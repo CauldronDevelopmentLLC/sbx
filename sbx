@@ -129,7 +129,7 @@ class SBX:
     self.local_uses       = []
     self.cmd_args         = []
     self.portals          = set()
-    self.dbus_forwards    = set()
+    self.dbus_forwards    = {} # Name -> methods, None for all
     self.loaded           = set()
     self.applied          = []
     self.rules            = {} # Name or (path, _name) -> (path, actions)
@@ -419,8 +419,14 @@ class SBX:
 
 
   def action_dbus_forward(self, params):
-    if isinstance(params, str): params = [params]
-    self.dbus_forwards.update(self.expand(name) for name in params)
+    if not isinstance(params, list): params = [params]
+
+    for fwd in params:
+      if isinstance(fwd, str): fwd = {'name': fwd}
+      name, methods = self.expand(fwd['name']), fwd.get('methods')
+      prev = self.dbus_forwards.get(name, set())
+      self.dbus_forwards[name] = None if methods is None or prev is None \
+        else prev | set(methods)
 
 
   def set_level(self, name, levels, value):
@@ -890,7 +896,9 @@ class SBX:
           self.start_helper(
             'sbx-portal', [dir, app_id] +
             [f'--portal={p}' for p in self.portals] +
-            [f'--forward={name}' for name in self.dbus_forwards],
+            [f'--forward={name}' + ('' if methods is None else
+                                    ':' + ','.join(sorted(methods)))
+             for name, methods in self.dbus_forwards.items()],
             f'{dir}/portal.log')
 
     bus = f'{self.runtime_dir}/bus'

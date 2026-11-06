@@ -36,7 +36,9 @@ The host's firewall is not involved.
 Rules which relax this:
 
 - ``host-net`` - Share the host's network.
-- ``cups``     - The host's CUPS on ``localhost:631``.
+- ``cups``     - The host's CUPS, via its socket and on ``localhost:631``.
+  Over the socket CUPS knows the sandbox's user without a password, so for
+  members of ``lpadmin`` it may change CUPS's settings.
 
 ``no-net`` gives loopback only.  ``allow-net`` unblocks ranges or single TCP
 ports, e.g. a VPN's subnet, but not the host's addresses.
@@ -72,7 +74,8 @@ Sandboxes never connect to the host's session bus.  With the ``portal`` or
   ``print.prefer_system_dialog``.
 - ``settings``, ``network-monitor``, ``proxy-resolver`` - Forwarded to the
   host's portal.
-- ``dbus-forward`` names - Forwarded to the host's bus.
+- ``dbus-forward`` names - Forwarded to the host's bus, or only calls of the
+  listed methods, e.g. ``screensaver``'s ``Inhibit`` and ``UnInhibit``.
 
 Nothing else is available and the bus cannot start services.  Dialogs use
 the host's portal backend, e.g. ``xdg-desktop-portal-gtk``.
@@ -201,3 +204,5 @@ X11 applications under Xwayland share one X server, see *X11*.
 - ``audio`` includes the microphone.
 - ``accessibility`` lets a sandbox read text from other applications.
 - ``gpu`` exposes the GPU driver's kernel interface.
+- ``gamepad`` exposes all input devices the user can read, normally only game
+  controllers, but keyboards too for members of the ``input`` group.

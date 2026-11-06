@@ -1,13 +1,25 @@
 _sbx_completions() {
-  local cur prev CMDS SBCMDS LIB
-  cur="${COMP_WORDS[COMP_CWORD]}"
-  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
+  local CMDS="create run update rename list ps enter list-rules delete show"
+  CMDS+=" edit template help"
+  local LIB cmd word opts i n=0 dashes=0
 
-  CMDS="create run update rename list ps enter list-rules delete show edit"
-  CMDS+=" template help"
-  SBCMDS="run update rename enter delete show edit template"
   LIB="$(dirname "$(readlink -f "$(command -v sbx)")")"
   [ -d "$LIB/../lib/sbx" ] && LIB+=/../lib/sbx # Else a checkout, as sbx does
+
+  # The subcommand and the number of its arguments before the cursor, without
+  # options and their values
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    word=${COMP_WORDS[i]}
+    if [ -z "$cmd" ]; then [[ $word == -* ]] || cmd=$word
+    elif [ $dashes = 0 ] && [ "$word" = -- ]; then dashes=1
+    elif [ $dashes = 1 ] || [[ $word != -* ]]; then
+      case ${COMP_WORDS[i-1]} in
+        -t|--template|-r|--rule|-c|--config|-C|--command) ;;
+        *) ((n++)) ;;
+      esac
+    fi
+  done
 
   case "$prev" in
     -t|--template|-c|--config) # Template names, <name>.yml or <name>/, or paths
@@ -17,23 +29,51 @@ _sbx_completions() {
         [ -e "$t" ] || continue
         t=${t%/config.yml}; t=${t%.yml}; tpls+=" ${t##*/}"
       done
-      COMPREPLY=( $(compgen -W "$tpls" -- ${cur}) )
-      [[ $cur == */* ]] && COMPREPLY+=( $(compgen -f -- ${cur}) )
+      COMPREPLY=( $(compgen -W "$tpls" -- "$cur") )
+      [[ $cur == */* ]] && COMPREPLY+=( $(compgen -f -- "$cur") )
       return
       ;;
     -r|--rule)
       COMPREPLY=( $(compgen -W "$(sbx list-rules 2>/dev/null | cut -d' ' -f1)" \
-                    -- ${cur}) )
+                    -- "$cur") )
       return
       ;;
+    -C|--command) COMPREPLY=( $(compgen -c -- "$cur") ); return ;;
   esac
 
-  if [[ " ${SBCMDS} " =~ .*\ ${prev}\ .* ]]; then
-    COMPREPLY=( $(compgen -W "$(sbx list)" -- ${cur}) )
-
-  elif [ $COMP_CWORD -eq 1 ]; then
-    COMPREPLY=( $(compgen -W "$CMDS" -- ${cur}) )
+  if [[ $cur == -* ]] && [ $dashes = 0 ]; then
+    case $cmd in
+      '')              opts="-v --verbose" ;;
+      create)          opts="-t --template -r --rule" ;;
+      run)             opts="-C --command" ;;
+      delete|template) opts="-f --force" ;;
+      list-rules)      opts="-c --config" ;;
+    esac
+    COMPREPLY=( $(compgen -W "$opts -h --help" -- "$cur") )
+    return
   fi
+
+  case $cmd in
+    '') COMPREPLY=( $(compgen -W "$CMDS" -- "$cur") ) ;;
+
+    create) # Name, command, then its arguments
+      if [ $n = 1 ]; then COMPREPLY=( $(compgen -c -- "$cur") )
+      elif [ $n -gt 1 ]; then compopt -o default; fi
+      ;;
+
+    enter) # Running sandbox or PID, command, then its arguments
+      if [ $n = 0 ]; then
+        COMPREPLY=( $(compgen -W "$(sbx ps 2>/dev/null |
+                                    awk 'NR > 1 {print $2, $1}')" -- "$cur") )
+      elif [ $n = 1 ]; then COMPREPLY=( $(compgen -c -- "$cur") )
+      else compopt -o default; fi
+      ;;
+
+    run|update|rename|delete|show|edit|template) # Sandbox, run's arguments
+      if [ $n = 0 ]; then COMPREPLY=( $(compgen -W "$(sbx list)" -- "$cur") )
+      elif [ $cmd = run ]; then compopt -o default; fi
+      ;;
+  esac
 }
 
 complete -F _sbx_completions sbx

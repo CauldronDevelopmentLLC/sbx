@@ -42,8 +42,11 @@ rules:
     - net: none
 
   cups:
-    - Allow access to the host's CUPS printing service on localhost:631.
+    - >-
+      Allow access to the host's CUPS printing service, via its socket and on
+      localhost:631.
     - host-port: 631
+    - bind: {path: /run/cups/cups.sock, try: true}
 
   proxy:
     - >-
@@ -196,6 +199,20 @@ rules:
     - bind: /sys/dev/char
     - bind: /sys/devices
 
+  gamepad:
+    - >-
+      Game controllers, via the kernel's input devices.  Keyboards and mice
+      are there too, readable only if the user can read them on the host,
+      e.g. in the "input" group, which would allow key logging.
+    - bind: {path: /dev/input, dev: true}
+    - bind: {path: /run/udev, try: true}
+    - bind: {path: /sys/class/input, try: true}
+    - bind: /sys/dev/char
+    - bind: /sys/devices
+    # udev's hotplug events do not reach the sandbox's network namespace, SDL
+    # finds new controllers with inotify instead
+    - env: {SDL_JOYSTICK_DISABLE_UDEV: 1}
+
   usb:
     - Enables USB access.
     - bind: {path: /dev/usb}
@@ -224,13 +241,22 @@ rules:
     - >-
       A web browser with GPU, audio including the microphone, cameras,
       ~/Downloads and its own sandbox.
-    - use: [gui, gpu, audio, video, downloads, userns]
+    - use: [gui, cups, gpu, audio, video, downloads, userns]
 
   firefox:
     - A special rule for running the Firefox web browser.
     - ifdef:
       - WAYLAND_DISPLAY
       - env: {MOZ_ENABLE_WAYLAND: 1}
+
+  screensaver:
+    - >-
+      Let the sandbox keep the screen saver, and so screen locking, off until
+      it exits, e.g. while playing video.  Only Inhibit and UnInhibit are
+      forwarded.
+    - dbus-forward:
+        name: org.freedesktop.ScreenSaver
+        methods: [Inhibit, UnInhibit]
 
   transmission:
     - Allow access to Transmission bittorrent client

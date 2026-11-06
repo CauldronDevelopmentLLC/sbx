@@ -212,10 +212,15 @@ class Service:
     self.clients  = {} # Private bus client -> host connection
     self.counter  = 0
 
-    # Forwarding routes: private bus name -> (host name, interfaces or None)
-    self.routes = {name: (name, None) for name in forwards}
+    # Forwarding routes: private bus name -> (host name, interfaces or None,
+    # methods or None), e.g. "--forward name:Method1,Method2"
+    self.routes = {}
+    for fwd in forwards:
+      name, sep, methods = fwd.partition(':')
+      methods = set(filter(None, methods.split(','))) if sep else None
+      self.routes[name] = (name, None, methods)
     ifaces = {PASSTHROUGH[p] for p in portals if p in PASSTHROUGH}
-    if ifaces: self.routes[DESKTOP] = (DESKTOP, ifaces)
+    if ifaces: self.routes[DESKTOP] = (DESKTOP, ifaces, None)
 
 
   def log(self, msg): print(msg, flush = True)
@@ -254,8 +259,9 @@ class Service:
       '/org/freedesktop/DBus', None, Gio.DBusSignalFlags.NONE,
       self.name_owner_changed)
 
-    # Relay forwarded broadcast signals
-    for host_name, ifaces in self.routes.values():
+    # Relay forwarded broadcast signals, none if only some methods are
+    for host_name, ifaces, methods in self.routes.values():
+      if methods is not None: continue
       for i in ifaces or [None]:
         self.host.signal_subscribe(
           host_name, i, None, None, None, Gio.DBusSignalFlags.NONE,
@@ -514,7 +520,8 @@ class Service:
     route = self.routes.get(msg.get_destination())
     if not route: return
 
-    host_name, ifaces = route
+    host_name, ifaces, methods = route
+    if methods is not None and msg.get_member() not in methods: return
     if ifaces is None: return host_name
 
     iface = msg.get_interface()
@@ -660,7 +667,8 @@ if __name__ == '__main__':
   parser.add_argument('--portal', action = 'append', default = [],
                       choices = PORTALS, help = 'enable a portal')
   parser.add_argument('--forward', action = 'append', default = [],
-                      help = 'forward a D-Bus name to the host')
+                      help = 'forward a D-Bus name to the host, ' +
+                      'name:Method1,Method2 only those methods')
   parser.add_argument('--verbose', action = 'store_true')
   args = parser.parse_args()
 

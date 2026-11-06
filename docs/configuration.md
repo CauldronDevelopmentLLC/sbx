@@ -147,8 +147,9 @@ Bind a host path, read-only by default.  Keys:
 ### ``chdir: <path>``
 Set the working directory.
 
-### ``dbus-forward: <name> | [<name>...]``
-Forward D-Bus names to the host's session bus, see
+### ``dbus-forward: <name> | {name: <name>, methods: [<method>...]} | [...]``
+Forward D-Bus names to the host's session bus, with ``methods`` only calls
+of those methods and no signals, see
 [D-Bus and portals](security.md#d-bus-and-portals).
 
 ### ``dev: <path> | {path: <path>, perms: <perms>}``
