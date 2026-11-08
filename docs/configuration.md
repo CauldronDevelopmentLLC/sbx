@@ -117,6 +117,59 @@ pre-hook: setup.sh
 post-hook: cleanup.sh "$SANDBOX_EXIT_CODE"
 ```
 
+## Resource limits
+
+With ``limits``, or ``--usage``, each run gets its own cgroup v2,
+``<parent>/<sandbox>.<pid>``, where ``<pid>`` is sbx's.  bwrap is moved into
+it before it starts.  pasta, sbx-portal and sbx-x11 stay outside.  If any
+requested limit can't be applied, sbx names the problem and runs nothing.
+
+The parent is ``--cgroup-parent`` or ``$SBX_CGROUP_PARENT``, a path under
+``/sys/fs/cgroup``.  It must be writable, hold no processes and enable the
+controllers needed in its ``cgroup.subtree_control``.  sbx must be in a cgroup
+it may move processes from, e.g. a leaf of the same delegated subtree.  This
+suits services, e.g. a unit with ``Delegate=yes`` which moves itself into a
+leaf and creates a parent beside it.  Every sbx using a parent must run in the
+same PID namespace, as sbx checks PIDs to find cgroups left by an sbx which was
+killed, empty ones it removes when it starts.
+
+Without a parent, systemd moves sbx into a new scope of the user, with
+``Delegate=yes``.  systemd delegates ``cpu``, ``memory`` and ``pids`` to users
+by default, ``cpuset`` needs a ``Delegate=`` override of ``user@.service``.
+
+sbx stops a run at its ``time`` or ``cpu-time`` limit, and when it receives
+SIGTERM or SIGINT, by sending SIGTERM to the run's processes and killing those
+left after ``grace``.  The exit code is the command's, or 124 when stopped at
+a time limit, like ``timeout``.  A run always dies with sbx, as with
+``die-with-parent``.  ``sbx enter`` joins the run's cgroup, so it must be run
+from a cgroup it may move processes from, too.
+
+``--usage <path>`` writes a report when the run ends, to a new file renamed
+over ``<path>``.  ``<path>`` should be where the sandbox can't write.
+
+```json
+{"exit": 0,               "stopped": null,
+ "wall_ms": 31240,        "cpu_usec": 1632410000,
+ "user_usec": 1598220000, "system_usec": 34190000,
+ "memory_peak": 6012534784,
+ "oom_kills": 0,          "memory_ooms": 0,
+ "pids_peak": 41,         "pids_max_hits": 0,
+ "limits": {"cpuset": "8-15", "memory": 6442450944}}
+```
+
+- ``exit``          - The command's exit code, negative for a signal.
+- ``stopped``       - Why sbx stopped the run: ``time``, ``cpu-time``,
+  ``signal`` or ``oom``, when the command was killed by SIGKILL and the cgroup
+  had an OOM kill.  ``null`` otherwise.
+- ``memory_peak``   - ``memory.peak``, Linux 5.19+.
+- ``oom_kills``     - ``memory.events oom_kill``.
+- ``memory_ooms``   - ``memory.events oom``, allocations which were about to
+  fail, whether a process was OOM killed or got ``ENOMEM``.
+- ``pids_peak``     - ``pids.peak``, ``null`` if the kernel lacks it.
+- ``pids_max_hits`` - ``pids.events max``.
+
+Requires Linux 5.14+, for ``cgroup.kill``.
+
 # Actions
 
 ### ``allow-net: <net> | [<net>...]``
@@ -157,7 +210,8 @@ Mount a new ``/dev``.
 
 ### ``die-with-parent: <bool>``
 Kill the sandbox when sbx exits.  Set by ``common``.  ``false`` lets it
-outlive sbx, e.g. when the command starts an application and returns.
+outlive sbx, e.g. when the command starts an application and returns, unless
+it has ``limits``.
 
 ### ``dir: <path> | {path: <path>, perms: <perms>}``
 Create a directory.
@@ -188,6 +242,27 @@ Apply the actions if the variable is set in sbx's environment, e.g.
 ### ``ifeq: [<value1>, <value2>, <action>...]``, ``ifneq: ...``
 Apply the actions if the values, after variable replacement, are equal or
 not equal.
+
+### ``limits: {<limit>: <value>...}``
+Limit the run's resources, see [Resource limits](#resource-limits).  A limit
+left out is not set, ``max`` clears one set by an earlier rule.
+
+- ``cpuset``      - CPUs the run may use, e.g. ``8-15``.
+- ``cpu``         - Bandwidth in CPUs, e.g. ``2.5``.
+- ``memory``      - Bytes, with an optional ``K``, ``M``, ``G`` or ``T``
+  suffix.  Files the run writes to a ``tmpfs`` count.
+- ``memory-high`` - Bytes at which the run is throttled, at most ``memory``.
+- ``swap``        - Bytes of swap, ``0`` disables it.
+- ``pids``        - Processes and threads.
+- ``cpu-time``    - Seconds of CPU time, summed over CPUs, before sbx stops
+  the run.  Checked once a second.
+- ``time``        - Seconds before sbx stops the run.
+- ``grace``       - Seconds between SIGTERM and killing the run, ``5`` by
+  default.
+
+```yaml
+- limits: {cpuset: $JOB_CPUS, memory: $JOB_MEMORY, swap: 0, pids: 256}
+```
 
 ### ``listen-port: <ports> | [<ports>...]``
 Forward TCP ports, e.g. ``8080`` or ``8000-8010``, on the host's

@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+'''Tests of sbx's "limits" on this machine's cgroups.  Runs in a systemd user
+scope with Delegate=yes, split into a leaf for the tests and "jobs", the
+parent given to sbx, as a service would.'''
+
+import os, sys, json, time, signal, subprocess, tempfile
+
+SBX  = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sbx')
+NAME = 'sbx-limits-test'
+
+if 'SBX_TEST_SCOPE' not in os.environ:
+  os.environ['SBX_TEST_SCOPE'] = '1'
+  os.execvp('systemd-run', ['systemd-run', '--user', '--scope', '-p', 'Delegate=yes', '--quiet', sys.executable,
+                            *sys.argv])
+
+def cg_read(path):
+  with open(path) as f: return f.read()
+
+def cg_write(path, data):
+  with open(path, 'w') as f: f.write(data)
+
+def populated(path): return 'populated 1' in cg_read(f'{path}/cgroup.events')
+
+def procs(path):
+  '''(PID, parent PID, command) of the processes in a cgroup.'''
+  out = []
+  for pid in cg_read(f'{path}/cgroup.procs').split():
+    try: out.append((pid, cg_read(f'/proc/{pid}/stat').split(') ')[1].split()[1], cg_read(f'/proc/{pid}/comm').strip()))
+    except OSError: pass # Exited
+  return out
+
+scope = '/sys/fs/cgroup' + cg_read('/proc/self/cgroup').strip().removeprefix('0::')
+os.mkdir(f'{scope}/test')
+cg_write(f'{scope}/test/cgroup.procs', '0')
+want = [c for c in ('cpuset', 'cpu', 'memory', 'pids') if c in cg_read(f'{scope}/cgroup.controllers').split()]
+JOBS = f'{scope}/jobs'
+os.mkdir(JOBS)
+for path in (scope, JOBS): cg_write(f'{path}/cgroup.subtree_control', ' '.join(f'+{c}' for c in want))
+os.environ['SBX_CGROUP_PARENT'] = JOBS
+
+tmp = tempfile.mkdtemp(prefix = 'sbx-limits-')
+os.environ['XDG_CONFIG_HOME'], os.environ['XDG_DATA_HOME'] = f'{tmp}/config', f'{tmp}/data'
+os.makedirs(f'{tmp}/config/sbx/containers/{NAME}')
+reports = 0
+
+fails = 0
+def check(name, ok, detail = ''):
+  global fails
+  fails += not ok
+  print(f'{"PASS" if ok else "FAIL"} {name}' + ('' if ok else f' {detail}'))
+
+def start(limits, command, usage = True, args = (), env = None):
+  global reports
+  limits = limits if isinstance(limits, list) else [limits]
+  config = {'imports': ['global'], 'use': ['common', 'no-net', '_test'], 'command': ['bash', '-c', command],
+            'rules': {'_test': [{'limits': l} for l in limits]}}
+  path = f'{tmp}/config/sbx/containers/{NAME}/config.yml'
+  with open(f'{path}.new', 'w') as f: json.dump(config, f) # YAML
+  os.replace(f'{path}.new', path) # Never partial for a run starting
+  reports += 1
+  report = f'{tmp}/usage-{reports}.json'
+  p = subprocess.Popen([SBX, 'run', NAME, *(['--usage', report] if usage else []), *args],
+                       stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True, env = env)
+  return p, report
+
+def load(report):
+  if not os.path.exists(report): return None
+  with open(report) as f: return json.load(f)
+
+def run(limits, command, **kw):
+  p, report = start(limits, command, **kw)
+  out, err = p.communicate(timeout = 120)
+  return p.returncode, load(report), out, err
+
+def wait_for(cond, timeout = 10):
+  end = time.monotonic() + timeout
+  while not cond():
+    if end < time.monotonic(): return False
+    time.sleep(0.05)
+  return True
+
+def running(p):
+  '''Wait until the run of sbx process p is in its cgroup.'''
+  cg = f'{JOBS}/{NAME}.{p.pid}'
+  if not wait_for(lambda: os.path.exists(cg) and populated(cg)):
+    raise Exception(f'Run {p.pid} did not start: {p.communicate(timeout = 30)}')
+  return cg
+
+try:
+  code, r, out, err = run({'memory': '256M'}, 'exit 3')
+  check('exit code passed through', code == 3 and r and r['exit'] == 3 and r['stopped'] is None, (code, r, err))
+
+  code, r, out, err = run({'memory': '64M', 'swap': 0}, "python3 -c \"b'x' * (512 << 20)\"")
+  check('memory hog is OOM-killed', r and r['oom_kills'] >= 1 and r['memory_ooms'] >= 1 and r['stopped'] == 'oom',
+        (code, r, err))
+
+  code, r, out, err = run({'memory': '64M', 'swap': 0}, 'head -c 256M /dev/zero > /tmp/fill')
+  check('tmpfs writes count toward memory', r and r['memory_ooms'] >= 1, (code, r, err))
+
+  code, r, out, err = run({'pids': 20}, 'for i in $(seq 50); do sleep 1 & done; wait')
+  check('fork bomb stops at pids', r and r['pids_max_hits'] >= 1 and (r['pids_peak'] or 0) <= 20, (code, r, err))
+
+  n = min(4, os.cpu_count())
+  code, r, out, err = run({'cpu-time': 2}, f'for i in $(seq {n}); do (while :; do :; done) & done; wait')
+  check(f'cpu-time stops {n} busy processes', code == 124 and r and r['stopped'] == 'cpu-time' and
+        2e6 <= r['cpu_usec'] and r['wall_ms'] < 2000 / n + 2500, (code, r, err))
+
+  code, r, out, err = run({'time': 2}, 'sleep 60')
+  check('time stops sleep', code == 124 and r and r['stopped'] == 'time' and r['wall_ms'] < 4000, (code, r, err))
+
+  code, r, out, err = run({'time': 1, 'grace': 1}, "trap '' TERM; sleep 30")
+  check('ignored SIGTERM, killed after grace', code == 124 and r and r['wall_ms'] < 4000, (code, r, err))
+
+  if 'cpuset' in want:
+    code, r, out, err = run({'cpuset': '0'}, 'grep Cpus_allowed_list /proc/self/status')
+    check('cpuset applied', out.split()[-1:] == ['0'], (out, err))
+  else: print('SKIP cpuset applied, cpuset is not delegated')
+
+  code, r, out, err = run([{'memory': '64M'}, {'memory': 'max'}], 'true')
+  check('memory: max clears an earlier memory', code == 0 and r and 'memory' not in r['limits'], (code, r, err))
+
+  code, r, out, err = run({'memory': '64M', 'memory-high': '128M'}, 'true')
+  check('memory-high above memory is rejected', code == 1 and r is None and 'memory-high' in err, (code, err))
+
+  p, report = start({'grace': 1}, "trap 'echo TERM; exit 7' TERM; echo ready; sleep 30 & wait")
+  cg = running(p)
+  p.stdout.readline() # The trap is set
+  p.send_signal(signal.SIGTERM)
+  out, err = p.communicate(timeout = 30)
+  r = load(report)
+  check('SIGTERM to sbx stops the run', p.returncode == 7 and 'TERM' in out and r and r['stopped'] == 'signal' and
+        not os.path.exists(cg), (p.returncode, out, err, r))
+
+  for parent, error in (('/nonexistent', 'not a cgroup'), (f'{scope}/test', 'holds processes')):
+    code, r, out, err = run({'memory': '64M'}, 'true', args = ['--cgroup-parent', parent])
+    check(f'parent {error}', code == 1 and r is None and error in err, (code, err))
+
+  os.mkdir(f'{scope}/ro', 0o555)
+  code, r, out, err = run({'memory': '64M'}, 'true', args = ['--cgroup-parent', f'{scope}/ro'])
+  check('read-only parent', code == 1 and r is None and 'not writable' in err, (code, err))
+
+  os.mkdir(f'{scope}/bare') # No controllers for children
+  code, r, out, err = run({'memory': '64M'}, 'true', args = ['--cgroup-parent', f'{scope}/bare'])
+  check('parent missing a controller', code == 1 and r is None and 'does not enable memory' in err, (code, err))
+
+  (p1, r1), (p2, r2) = (start({'memory': '64M'}, 'sleep 1') for _ in range(2))
+  for p in (p1, p2): p.communicate(timeout = 30)
+  check('concurrent runs', p1.returncode == p2.returncode == 0 and load(r1) and load(r2), (p1.returncode, p2.returncode))
+
+  # Killed as soon as bwrap is in its cgroup, before bwrap can set PDEATHSIG
+  survived = []
+  for _ in range(10):
+    p, _ = start({'memory': '64M'}, 'sleep 30', usage = False)
+    cg = running(p)
+    p.kill()
+    if not wait_for(lambda: not populated(cg), 2): survived.append((cg.rsplit('/', 1)[1], procs(cg)))
+    p.communicate()
+  check('sandbox dies with sbx killed at start', not survived, survived)
+
+  live, _ = start({'memory': '64M'}, 'sleep 30', usage = False)
+  dead, _ = start({'memory': '64M'}, 'sleep 30', usage = False)
+  live_cg, dead_cg = running(live), running(dead)
+  dead.kill()
+  dead.communicate()
+  wait_for(lambda: not populated(dead_cg))
+  code, r, out, err = run({'memory': '64M'}, 'true')
+  check('stale cgroups removed, live one kept', code == 0 and not os.path.exists(dead_cg) and
+        os.path.exists(live_cg) and populated(live_cg), (code, err))
+
+  out = subprocess.run([SBX, 'enter', NAME, '--', 'cat', '/proc/self/cgroup'], capture_output = True, text = True)
+  check('sbx enter joins the cgroup', out.stdout.strip().endswith(f'/{NAME}.{live.pid}'), out)
+  live.terminate()
+  live.communicate()
+
+  # sbx keeps the PID of the process which execs it
+  start({'memory': '64M'}, 'true') # Writes the config
+  rd, wr = os.pipe()
+  pid = os.fork()
+  if pid == 0:
+    os.close(wr)
+    os.read(rd, 1)
+    os.execv(SBX, [SBX, 'run', NAME])
+  os.close(rd)
+  os.mkdir(f'{JOBS}/{NAME}.{pid}')
+  os.write(wr, b'x')
+  os.close(wr)
+  code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+  check('stale cgroup with a recycled PID is replaced', code == 0 and not os.path.exists(f'{JOBS}/{NAME}.{pid}'), code)
+
+  env = {k: v for k, v in os.environ.items() if k != 'SBX_CGROUP_PARENT'}
+  code, r, out, err = run({'memory': '64M'}, 'cat /proc/self/cgroup', env = env)
+  check('no parent: a systemd scope', code == 0 and f'/sbx-{NAME}-' in out and r, (code, out, err))
+
+  uid  = os.getuid()
+  user = f'/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers'
+  if 'cpuset' not in cg_read(user).split():
+    code, r, out, err = run({'cpuset': '0'}, 'true', env = env)
+    check('no parent: undelegated controller fails', code == 1 and r is None and 'cpuset' in err, (code, err))
+  else: print('SKIP no parent: undelegated controller fails, cpuset is delegated')
+
+  check('no partial reports', not [f for f in os.listdir(tmp) if f.startswith('.usage-')])
+  left = [f for f in os.listdir(JOBS) if os.path.isdir(f'{JOBS}/{f}')]
+  check('no cgroups left', not left, left)
+
+finally:
+  subprocess.run(['rm', '-rf', tmp])
+  for path in ('ro', 'bare', 'jobs'):
+    try: os.rmdir(f'{scope}/{path}')
+    except OSError: pass
+
+sys.exit(1 if fails else 0)

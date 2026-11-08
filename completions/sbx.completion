@@ -15,7 +15,8 @@ _sbx_completions() {
     elif [ $dashes = 0 ] && [ "$word" = -- ]; then dashes=1
     elif [ $dashes = 1 ] || [[ $word != -* ]]; then
       case ${COMP_WORDS[i-1]} in
-        -t|--template|-r|--rule|-c|--config|-C|--command) ;;
+        -t|--template|-r|--rule|-c|--config|-C|--command|--cgroup-parent|\
+        --usage) ;;
         *) ((n++)) ;;
       esac
     fi
@@ -39,13 +40,14 @@ _sbx_completions() {
       return
       ;;
     -C|--command) COMPREPLY=( $(compgen -c -- "$cur") ); return ;;
+    --cgroup-parent|--usage) compopt -o default; COMPREPLY=(); return ;;
   esac
 
   if [[ $cur == -* ]] && [ $dashes = 0 ]; then
     case $cmd in
       '')              opts="-v --verbose" ;;
       create)          opts="-t --template -r --rule" ;;
-      run)             opts="-C --command" ;;
+      run)             opts="-C --command --cgroup-parent --usage" ;;
       delete|template) opts="-f --force" ;;
       list-rules)      opts="-c --config" ;;
     esac

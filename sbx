@@ -2,7 +2,9 @@
 
 import argparse
 import os
+import re
 import sys
+import select
 import tempfile
 import yaml
 import shlex
@@ -45,9 +47,16 @@ BLOCKED_NETS   = ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16',
                   'fe80::/10', 'ff00::/8')
 DNS_FORWARD    = '192.0.2.53' # TEST-NET-1, pasta maps it to the host's resolver
 NS_GET_USERNS  = 0xb701       # From linux/nsfs.h
-PR_SET_SECCOMP, PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS = 22, 24, 38
+PR_SET_PDEATHSIG, PR_SET_SECCOMP, PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS = \
+  1, 22, 24, 38
 SECCOMP_MODE_FILTER = 2
 PROXY_VARS     = ('http_proxy', 'https_proxy', 'ftp_proxy') # For proxy: <url>
+LIMITS         = ('cpuset', 'cpu', 'memory', 'memory-high', 'swap', 'pids',
+                  'cpu-time', 'time', 'grace')
+CGROUP_FILES   = {'cpuset': 'cpuset.cpus', 'cpu': 'cpu.max', # <controller>.*
+                  'memory': 'memory.max', 'memory-high': 'memory.high',
+                  'swap': 'memory.swap.max', 'pids': 'pids.max'}
+CGROUP_ROOT    = '/sys/fs/cgroup'
 
 
 class SBError(Exception): pass
@@ -105,6 +114,51 @@ def parse_ports(s):
   return f'{first}-{last}' if first < last else str(first)
 
 
+def parse_size(s):
+  '''Bytes with an optional K, M, G or T suffix.'''
+  m = re.fullmatch(r'(\d+(?:\.\d+)?)([KMGT]?)', s, re.I)
+  if not m: raise ValueError
+  return int(float(m[1]) * 1024 ** ' KMGT'.index(m[2].upper() or ' '))
+
+
+def parse_limit(key, s):
+  try:
+    if key == 'cpuset':
+      if not re.fullmatch(r'\d+(-\d+)?(,\d+(-\d+)?)*', s): raise ValueError
+      return s
+    if key in ('memory', 'memory-high', 'swap'): return parse_size(s)
+    value = int(s) if key == 'pids' else float(s)
+    if value < 0 or (key == 'cpu' and not value): raise ValueError
+    return value
+  except ValueError: raise SBError(f'"limits": invalid {key} "{s}"')
+
+
+def cg_read(path):
+  with open(path) as f: return f.read()
+
+
+def cg_write(path, data):
+  with open(path, 'w') as f: f.write(data)
+
+
+def cg_int(path):
+  '''An optional cgroup file holding a number, None if missing.'''
+  try: return int(cg_read(path))
+  except FileNotFoundError: return None
+
+
+def cg_keys(path):
+  '''An optional cgroup file of "<key> <value>" lines, {} if missing.'''
+  try: lines = cg_read(path).splitlines()
+  except FileNotFoundError: return {}
+  return {k: int(v) for k, v in (line.split() for line in lines)}
+
+
+def own_cgroup():
+  with open('/proc/self/cgroup') as f:
+    return CGROUP_ROOT + f.read().strip().removeprefix('0::')
+
+
 def find_lib():
   '''sbx's system files, in <prefix>/lib/sbx or, in a checkout, next to sbx.'''
   bin = os.path.dirname(os.path.realpath(__file__))
@@ -146,6 +200,12 @@ class SBX:
     self.host_ports       = set()
     self.listen_ports     = set()
     self.proxies          = set()
+    self.limits           = {}
+    self.cgroup           = None # The run's, see setup_cgroup()
+    self.stopped          = None # Why sbx stopped the run, see stop()
+    self.stop_at          = None
+    self.bwrap            = None # PID
+    self.guard            = None # See guard_cgroup()
 
 
   @cached_property
@@ -489,6 +549,16 @@ class SBX:
     else: raise SBError('"proxy" requires a URL or true')
 
 
+  def action_limits(self, params):
+    if not isinstance(params, dict): raise SBError('"limits" requires dict')
+
+    for key, value in params.items():
+      if key not in LIMITS: raise SBError(f'Unknown limit "{key}"')
+      value = self.expand(value)
+      if value == 'max': self.limits.pop(key, None) # Clears an earlier limit
+      else: self.limits[key] = parse_limit(key, value)
+
+
   def action_file(self, params):
     if isinstance(params, str): params = dict(path = params)
 
@@ -707,6 +777,8 @@ class SBX:
     os.makedirs(self.state, mode = 0o700, exist_ok = True)
     with open(f'{self.state}/env.json', 'w') as f: json.dump(env, f)
     with open(f'{self.state}/seccomp.bpf', 'wb') as f: f.write(self.seccomp_bpf)
+    if self.cgroup:
+      with open(f'{self.state}/cgroup', 'w') as f: f.write(self.cgroup)
 
 
   def revoke_x11(self):
@@ -912,6 +984,255 @@ class SBX:
         f'{self.runtime_dir}/doc'))
 
 
+  def setup_cgroup(self):
+    '''The run's cgroup, <parent>/<sandbox>.<pid>, with its limits.  Fails if
+    any of them can't be applied.'''
+    limits = self.limits
+    if not (limits or self.args.usage): return
+    if not os.path.exists(f'{CGROUP_ROOT}/cgroup.controllers'):
+      raise SBError('"limits" requires cgroup v2')
+    if limits.get('memory-high', 0) > limits.get('memory', float('inf')):
+      raise SBError('"limits": memory-high is above memory')
+
+    # The report needs memory.* and pids.*
+    controllers = {CGROUP_FILES[k].split('.')[0]
+                   for k in limits if k in CGROUP_FILES}
+    if self.args.usage: controllers |= {'memory', 'pids'}
+
+    parent = self.args.cgroup_parent or os.environ.get('SBX_CGROUP_PARENT')
+    if parent:
+      self.check_cgroup_parent(parent, controllers)
+      self.remove_stale_cgroups(parent)
+    else: parent = self.start_scope(controllers)
+
+    path = f'{parent}/{self.args.name}.{os.getpid()}'
+    try: os.mkdir(path)
+    except FileExistsError: # Stale, no other running sbx can have this PID
+      try:
+        os.rmdir(path)
+        os.mkdir(path)
+      except OSError as e:
+        raise SBError(f'Cannot replace stale cgroup "{path}": {e}')
+    except OSError as e: raise SBError(f'Cannot create cgroup "{path}": {e}')
+
+    try:
+      for key, file in CGROUP_FILES.items():
+        if key not in limits: continue
+        value = limits[key]
+        if key == 'cpu': value = f'{round(value * 100000)} 100000'
+        cg_write(f'{path}/{file}', str(value))
+    except OSError as e:
+      os.rmdir(path)
+      raise SBError(f'Cannot set "{key}" limit in "{path}": {e}')
+
+    self.cgroup = path
+    self.guard_cgroup()
+
+
+  def guard_cgroup(self):
+    '''Kill the run when sbx exits, even by SIGKILL.  bwrap's
+    --die-with-parent has gaps, e.g. while its child in a new PID namespace
+    starts.  After a normal exit the cgroup is already gone.'''
+    r, self.guard = os.pipe() # The write end is held until sbx exits
+
+    if os.fork() == 0:
+      try:
+        os.setsid() # Not stopped by the terminal's SIGINT
+        os.close(self.guard)
+        os.read(r, 1) # EOF
+        cg_write(f'{self.cgroup}/cgroup.kill', '1')
+      except OSError: pass
+      finally: os._exit(0)
+
+    os.close(r)
+
+
+  def check_cgroup_parent(self, parent, controllers):
+    if not os.path.isfile(f'{parent}/cgroup.procs'):
+      raise SBError(f'cgroup parent "{parent}" is not a cgroup')
+    if not os.access(parent, os.W_OK):
+      raise SBError(f'cgroup parent "{parent}" is not writable')
+    if cg_read(f'{parent}/cgroup.procs').strip():
+      raise SBError(f'cgroup parent "{parent}" holds processes')
+
+    enabled = cg_read(f'{parent}/cgroup.subtree_control').split()
+    missing = sorted(controllers - set(enabled))
+    if missing:
+      raise SBError(f'cgroup parent "{parent}" does not enable ' +
+                    f'{", ".join(missing)} in cgroup.subtree_control')
+
+
+  def remove_stale_cgroups(self, parent):
+    '''Cgroups of runs whose sbx was killed, empty and named after a PID no
+    longer running.  A cgroup another sbx just created has its PID.  rmdir
+    refuses cgroups with processes, so a race can't remove a live one.'''
+    for name in os.listdir(parent):
+      m = re.fullmatch(r'.+\.(\d+)', name)
+      if not m: continue
+
+      try:
+        os.kill(int(m[1]), 0)
+        continue
+      except ProcessLookupError: pass
+      except PermissionError: continue # Running, as another user
+
+      try: os.rmdir(f'{parent}/{name}')
+      except OSError: pass
+
+
+  def start_scope(self, controllers):
+    '''Without a parent, systemd moves sbx into a new scope, delegated to the
+    user, which becomes the parent.  A cgroup holding processes cannot enable
+    controllers for its children, so sbx moves on into a leaf.'''
+    from gi.repository import Gio, GLib
+
+    unit = re.sub(r'[^\w.:-]', '_', f'sbx-{self.args.name}-{os.getpid()}') + \
+      '.scope'
+    try:
+      # PID 0 is the caller, found by systemd in any PID namespace sbx is in
+      props = [('PIDs', GLib.Variant('au', [0])),
+               ('Delegate', GLib.Variant('b', True))]
+      Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+        'org.freedesktop.systemd1', '/org/freedesktop/systemd1',
+        'org.freedesktop.systemd1.Manager', 'StartTransientUnit',
+        GLib.Variant('(ssa(sv)a(sa(sv)))', (unit, 'fail', props, [])), None,
+        Gio.DBusCallFlags.NONE, -1)
+    except GLib.Error as e:
+      raise SBError(f'Failed to create systemd scope "{unit}": {e.message}')
+
+    # The move happens once systemd runs the job
+    for _ in range(500):
+      scope = own_cgroup()
+      if scope.endswith(f'/{unit}'): break
+      time.sleep(0.01)
+    else: raise SBError(f'systemd did not move sbx into "{unit}"')
+
+    try:
+      os.mkdir(f'{scope}/sbx')
+      cg_write(f'{scope}/sbx/cgroup.procs', '0')
+    except OSError as e: raise SBError(f'Cannot move into "{scope}/sbx": {e}')
+
+    try:
+      if controllers:
+        cg_write(f'{scope}/cgroup.subtree_control',
+                 ' '.join(f'+{c}' for c in sorted(controllers)))
+    except OSError as e:
+      raise SBError(f'Cannot enable {", ".join(sorted(controllers))} in ' +
+                    f'"{scope}": {e}.  systemd delegates cpu, memory and ' +
+                    'pids to users by default, cpuset needs a Delegate= ' +
+                    'override of user@.service')
+
+    return scope
+
+
+  def stop(self, reason = None):
+    '''SIGTERM the run's processes, supervise() kills those left after
+    "grace".  The first reason given is kept.  Not bwrap, whose death would
+    kill the sandbox at once, via --die-with-parent.'''
+    if self.stop_at is not None: return
+    self.stopped, self.stop_at = reason, time.monotonic()
+
+    for pid in map(int, cg_read(f'{self.cgroup}/cgroup.procs').split()):
+      if pid == self.bwrap: continue
+      try: os.kill(pid, signal.SIGTERM)
+      except ProcessLookupError: pass
+
+
+  def supervise(self, child):
+    '''Wait until the run's cgroup is empty, stopping the run at its time
+    limits, on SIGTERM or SIGINT, or when the command exits.  Returns the exit
+    code.'''
+    cg, limits, self.bwrap = self.cgroup, self.limits, child
+    grace  = limits.get('grace', 5)
+    start  = time.monotonic()
+    status = None
+    killed = False
+    pidfd  = os.pidfd_open(child)
+    wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    poll   = select.poll()
+    poll.register(pidfd, select.POLLIN)
+    poll.register(wake_r, select.POLLIN)
+
+    handlers = {sig: signal.signal(sig, lambda *_: self.stop('signal'))
+                for sig in (signal.SIGTERM, signal.SIGINT)}
+    signal.set_wakeup_fd(wake_w)
+
+    try:
+      with open(f'{cg}/cgroup.events') as events:
+        poll.register(events, select.POLLPRI) # Changed, e.g. populated
+
+        while True:
+          events.seek(0)
+          if 'populated 0' in events.read().splitlines(): break
+
+          now = time.monotonic()
+          if 'time' in limits and limits['time'] <= now - start:
+            self.stop('time')
+          if 'cpu-time' in limits and limits['cpu-time'] * 1e6 <= \
+             cg_keys(f'{cg}/cpu.stat')['usage_usec']: self.stop('cpu-time')
+
+          timeout = 1 # Polls cpu.stat once a second
+          if self.stop_at is not None and not killed:
+            left = self.stop_at + grace - now
+            if 0 < left: timeout = min(timeout, left)
+            else:
+              cg_write(f'{cg}/cgroup.kill', '1')
+              killed = True
+
+          for fd, _ in poll.poll(timeout * 1000):
+            if fd == pidfd:
+              status = os.waitpid(child, 0)[1]
+              poll.unregister(pidfd)
+              self.stop() # The run ends with its command
+            elif fd == wake_r: os.read(wake_r, 64)
+
+    finally:
+      signal.set_wakeup_fd(-1)
+      for sig, handler in handlers.items(): signal.signal(sig, handler)
+      for fd in (pidfd, wake_r, wake_w): os.close(fd)
+
+    wall = time.monotonic() - start
+    if status is None: status = os.waitpid(child, 0)[1]
+    exit_code = os.waitstatus_to_exitcode(status)
+
+    # bwrap exits with 128 + the signal which killed the command
+    mem = cg_keys(f'{cg}/memory.events')
+    if self.stopped is None and mem.get('oom_kill') and \
+       exit_code in (-signal.SIGKILL, 128 + signal.SIGKILL):
+      self.stopped = 'oom'
+
+    cpu   = cg_keys(f'{cg}/cpu.stat')
+    usage = {
+      'exit': exit_code, 'stopped': self.stopped, 'wall_ms': round(wall * 1000),
+      'cpu_usec': cpu['usage_usec'], 'user_usec': cpu['user_usec'],
+      'system_usec': cpu['system_usec'],
+      'memory_peak': cg_int(f'{cg}/memory.peak'),
+      'oom_kills': mem.get('oom_kill'), 'memory_ooms': mem.get('oom'),
+      'pids_peak': cg_int(f'{cg}/pids.peak'),
+      'pids_max_hits': cg_keys(f'{cg}/pids.events').get('max'),
+      'limits': limits}
+
+    try: os.rmdir(cg)
+    except OSError as e:
+      print(f'WARNING: Failed to remove cgroup "{cg}": {e}', file = sys.stderr)
+
+    if self.args.usage: self.write_usage(usage)
+
+    # Like timeout(1)
+    return 124 if self.stopped in ('time', 'cpu-time') else exit_code
+
+
+  def write_usage(self, usage):
+    '''A new file renamed over the report, so it is never partial.'''
+    path = os.path.abspath(self.args.usage)
+    try:
+      fd, tmp = tempfile.mkstemp(dir = os.path.dirname(path),
+                                 prefix = '.usage-')
+      with open(fd, 'w') as f: json.dump(usage, f)
+      os.replace(tmp, path)
+    except OSError as e: raise SBError(f'Failed to write "{path}": {e}')
+
+
   def run(self):
     # Load config
     self.require_config()
@@ -948,9 +1269,11 @@ class SBX:
     self.setup_x11() # Last, so errors above don't leave a cookie unrevoked
     self.watch_sandbox()
     self.setup_net() # After watch_sandbox()'s fork, which would hold the pipes
+    self.setup_cgroup() # After the helpers, which stay outside the run's
 
-    # Die with parent
-    if self.die_with_parent: self.cmd_args.append('--die-with-parent')
+    # Die with parent, always with a cgroup, sbx enforces its time limits
+    die = self.die_with_parent or self.cgroup
+    if die: self.cmd_args.append('--die-with-parent')
 
     # Build command (wrap in login shell so ~/.profile is sourced)
     cmd = ['bwrap'] + self.cmd_args + ['bash', '-lc', shlex.join(exp_command)]
@@ -958,11 +1281,31 @@ class SBX:
 
     # Execute
     self.save_state()
+    go_r, go_w = os.pipe()
+    parent = os.getpid()
     child = os.fork()
-    if child == 0: os.execvp(cmd[0], cmd)
+    if child == 0:
+      os.close(go_w)
+      # bwrap sets this too, but sbx may be killed before bwrap runs
+      if die:
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if os.getppid() != parent: os._exit(1)
+      if os.read(go_r, 1) != b'x': os._exit(1) # Not in its cgroup
+      os.execvp(cmd[0], cmd)
+
+    # Into the run's cgroup before bwrap starts, so nothing escapes its limits
+    os.close(go_r)
+    if self.cgroup:
+      try: cg_write(f'{self.cgroup}/cgroup.procs', str(child))
+      except OSError as e:
+        os.rmdir(self.cgroup)
+        raise SBError(f'Failed to move bwrap into "{self.cgroup}": {e}')
+    os.write(go_w, b'x')
+    os.close(go_w)
+
     if self.net == 'isolated': self.start_net()
-    _, status = os.waitpid(child, 0)
-    exit_code = os.waitstatus_to_exitcode(status)
+    if self.cgroup: exit_code = self.supervise(child)
+    else: exit_code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
 
     # Cleanup temp dirs
     for path in self.tempdirs:
@@ -1251,6 +1594,13 @@ class SBX:
       with open(f'{state}/seccomp.bpf', 'rb') as f: bpf = f.read()
     except OSError as e: raise SBError(f'Cannot enter "{name}": {e}')
 
+    # Limited like the sandbox, joined while the host's /sys is visible
+    if os.path.exists(f'{state}/cgroup'):
+      cgroup = cg_read(f'{state}/cgroup')
+      try: cg_write(f'{cgroup}/cgroup.procs', '0')
+      except OSError as e:
+        raise SBError(f'Cannot join the sandbox\'s cgroup "{cgroup}": {e}')
+
     # The sandbox command's working directory, or the root
     with open(f'/proc/{init}/task/{init}/children') as f: children = f.read()
     cwd = os.open(f'/proc/{children.split()[0]}/cwd' if children else
@@ -1336,6 +1686,11 @@ run_parser = subs.add_parser('run', help = 'run an existing sandbox')
 run_parser.add_argument('name', help = 'name of the sandbox')
 run_parser.add_argument(
   '--command', '-C', help = 'override the sandbox command')
+run_parser.add_argument(
+  '--cgroup-parent', help = 'cgroup to create the run\'s cgroup in, for ' +
+  '"limits", default $SBX_CGROUP_PARENT or a new systemd scope')
+run_parser.add_argument(
+  '--usage', help = 'write the run\'s resource usage to this file as JSON')
 run_parser.add_argument('args', nargs = '*',
   help = 'optional additional arguments to pass to the sandbox command')
 

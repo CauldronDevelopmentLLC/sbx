@@ -38,7 +38,7 @@ function __fish_sbx_nargs
             continue
         end
         switch $arg
-            case -t --template -r --rule -c --config -C --command
+            case -t --template -r --rule -c --config -C --command --cgroup-parent --usage
                 set skip 1
             case '-*'
             case '*'
@@ -81,6 +81,8 @@ complete -r -c sbx -n '__fish_seen_subcommand_from list-rules' -s c -l config -d
 
 # Options for 'run'
 complete -x -c sbx -n '__fish_seen_subcommand_from run' -s C -l command -d 'Override the sandbox command' -a '(__fish_complete_command)'
+complete -r -c sbx -n '__fish_seen_subcommand_from run' -l cgroup-parent -d 'cgroup to create the run\'s cgroup in'
+complete -r -c sbx -n '__fish_seen_subcommand_from run' -l usage -d 'Write the run\'s resource usage to this file'
 
 # Subcommands that take a sandbox name first
 for cmd in delete edit rename run show template update
