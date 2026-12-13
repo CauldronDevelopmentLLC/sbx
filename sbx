@@ -183,6 +183,7 @@ class SBX:
     self.local_uses       = []
     self.cmd_args         = []
     self.portals          = set()
+    self.no_portals       = set() # Removed with "-<portal>", in any rule
     self.dbus_forwards    = {} # Name -> methods, None for all
     self.loaded           = set()
     self.applied          = []
@@ -475,7 +476,9 @@ class SBX:
 
   def action_portal(self, params):
     if isinstance(params, str): params = [params]
-    self.portals.update(params)
+    for portal in params:
+      if portal.startswith('-'): self.no_portals.add(portal[1:])
+      else: self.portals.add(portal)
 
 
   def action_dbus_forward(self, params):
@@ -727,7 +730,7 @@ class SBX:
 
     path = f'{self.runtime_dir}/Xauthority'
     self.cmd_args.extend((
-      '--ro-bind-data', f'{fork_and_write(cookie)}', path,
+      '--ro-bind', self.state_file('Xauthority', cookie), path,
       '--setenv', 'XAUTHORITY', path, '--setenv', 'DISPLAY', display))
 
 
@@ -764,6 +767,16 @@ class SBX:
       self.revoke_x11()
       shutil.rmtree(self.state, ignore_errors = True)
       os._exit(0)
+
+
+  def state_file(self, name, data):
+    '''A file for the run, bound rather than passed with --ro-bind-data, whose
+    deleted file a nested bwrap cannot bind.'''
+    os.makedirs(self.state, mode = 0o700, exist_ok = True)
+    path = f'{self.state}/{name}'
+    with open(path, 'wb' if isinstance(data, bytes) else 'w',
+              opener = lambda p, f: os.open(p, f, 0o600)) as f: f.write(data)
+    return path
 
 
   def save_state(self):
@@ -829,7 +842,7 @@ class SBX:
     except OSError: conf = ''
     conf += f'nameserver {DNS_FORWARD}\n'
     self.cmd_args.extend(
-      ('--ro-bind-data', f'{fork_and_write(conf)}', '/etc/resolv.conf'))
+      ('--ro-bind', self.state_file('resolv.conf', conf), '/etc/resolv.conf'))
 
 
   def allow_proxies(self):
@@ -877,7 +890,9 @@ class SBX:
     for fd in self.net_fds: os.close(fd)
     with open(self.net_info) as f: info = f.read()
     if not info: return # bwrap failed and reports why
-    pid    = str(json.loads(info)['child-pid'])
+    pid    = json.loads(info)['child-pid']
+    try: pidfd = os.pidfd_open(pid)
+    except ProcessLookupError: return # Likewise
     ports  = ','.join(sorted(self.host_ports)) or 'none'
     listen = ','.join(sorted(self.listen_ports))
     listen = f'127.0.0.1/{listen}' if listen else 'none' # Host loopback only
@@ -893,7 +908,7 @@ class SBX:
          '--map-host-loopback', 'none', '--map-guest-addr', 'none',
          '--host-lo-to-ns-lo', # listen-port reaches servers on 127.0.0.1
          '--dns-forward', DNS_FORWARD, '-t', listen, '-u', 'none', '-T', ports,
-         '-U', 'none', pid], check = True)
+         '-U', 'none', str(pid)], check = True)
 
       for version, rules in self.net_rules().items():
         subprocess.run(
@@ -904,8 +919,11 @@ class SBX:
       os.close(owner)
 
     except (OSError, subprocess.CalledProcessError) as e:
-      os.kill(int(pid), signal.SIGKILL) # Never run partially configured
+      if select.select([pidfd], [], [], 0)[0]: return # bwrap reports why
+      # Never run partially configured
+      signal.pidfd_send_signal(pidfd, signal.SIGKILL)
       raise SBError(f'Failed to set up network: {e}')
+    finally: os.close(pidfd)
 
     os.write(self.net_block, b'x')
     os.close(self.net_block)
@@ -947,6 +965,7 @@ class SBX:
 
 
   def setup_portal(self):
+    self.portals -= self.no_portals
     if not (self.portals or self.dbus_forwards): return
     self.require_session('D-Bus')
 
@@ -1038,7 +1057,8 @@ class SBX:
     if os.fork() == 0:
       try:
         os.setsid() # Not stopped by the terminal's SIGINT
-        os.close(self.guard)
+        os.closerange(0, r) # Holds no pipes the run waits on
+        os.closerange(r + 1, os.sysconf('SC_OPEN_MAX'))
         os.read(r, 1) # EOF
         cg_write(f'{self.cgroup}/cgroup.kill', '1')
       except OSError: pass

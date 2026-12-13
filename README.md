@@ -25,7 +25,7 @@ sbx create brave -t brave
 sbx run brave
 sbx update brave            # Updates the install shared by brave sandboxes
 
-# Visual Studio Code, its projects live in the sandbox's home
+# Visual Studio Code, also e.g. -t zed, its projects live in the sandbox's home
 sbx create code -t vscode
 sbx run code
 

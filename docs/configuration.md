@@ -276,6 +276,8 @@ If several are requested, the most permissive wins.
 
 ### ``portal: <portal> | [<portal>...]``
 Enable portals, see [D-Bus and portals](security.md#d-bus-and-portals).
+``-<portal>`` disables one, whichever rule enables it, e.g. ``portal:
+[-file-chooser]``.
 
 ### ``proc: <path> | {path: <path>, perms: <perms>}``
 Mount a new ``/proc``.
