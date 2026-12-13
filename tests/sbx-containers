@@ -54,6 +54,18 @@ try:
     p.communicate(timeout = 30)
     check(f'net {net}: client reaches server on localhost', ok and out == 'hi\n', (out, p.returncode))
 
+  write({'server': bash('sleep 1; ' + SERVER), 'client': bash('curl -s localhost:8000/', **{'wait-port': 8000})})
+  p = start()
+  try: out = p.stdout.readline()
+  finally: p.send_signal(signal.SIGTERM)
+  p.communicate(timeout = 30)
+  check('wait-port waits for the server', out == 'hi\n', out)
+
+  write({'a': bash('touch ~/started', **{'wait-port': {'port': 9, 'timeout': 1}})})
+  r = sbx('run', NAME)
+  check('wait-port times out', r.returncode == 1 and 'Port 9 not ready after 1 seconds' in r.stderr and
+        not os.path.exists(f'{HOME}/a/started'), (r.returncode, r.stderr))
+
   write({'a': bash('echo $SANDBOX > ~/name; echo a > /tmp/mark; touch ~/a; sleep 1'),
          'b': bash('sleep 0.5; echo $SANDBOX > ~/name; test -e /tmp/mark && echo seen; '
                    'exit 3')},
@@ -101,11 +113,15 @@ try:
   r = sbx('run', NAME, '-C', 'true')
   check('--command refused', r.returncode == 1 and '--command' in r.stderr, r.stderr)
 
-  write({'a': bash('true', **{'update-hook': 'echo update $SANDBOX'}), 'b': bash('true'),
-         'c': bash('true', **{'update-hook': 'echo update $SANDBOX'})})
+  hook = {'update-hook': 'echo update $SANDBOX $SANDBOX_HOME $SANDBOX_BASE'}
+  write({'a': bash('true', **hook), 'b': bash('true'), 'c': bash('true', **hook)})
   r = sbx('update', NAME)
   check('update runs each container\'s update-hook', r.returncode == 0 and
-        r.stdout == f'update {NAME}/a\nupdate {NAME}/c\n', (r.stdout, r.stderr))
+        r.stdout == ''.join(f'update {NAME}/{c} {HOME}/{c} {HOME}\n' for c in 'ac'), (r.stdout, r.stderr))
+
+  with open(CONFIG, 'w') as f: json.dump({'imports': ['global'], 'update-hook': 'echo $SANDBOX_HOME $SANDBOX_BASE'}, f)
+  r = sbx('update', NAME)
+  check('SANDBOX_BASE is SANDBOX_HOME without containers', r.stdout == f'{HOME} {HOME}\n', (r.stdout, r.stderr))
 
   with open(CONFIG, 'w') as f:
     json.dump({'imports': ['../base.yml'], 'containers': {'b': {'use': ['_b'], 'rules': {'_b': [{'env': {'B': 'x'}}]}}}}, f)

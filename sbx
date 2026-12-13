@@ -921,6 +921,38 @@ class SBX:
       ('--ro-bind', self.state_file('resolv.conf', conf), '/etc/resolv.conf'))
 
 
+  def wait_port(self):
+    '''Wait until "wait-port", a TCP port on localhost in the sandbox's
+    network, accepts connections, e.g. another container's server.'''
+    wait = self.config.get('wait-port')
+    if wait is None: return
+    if not isinstance(wait, dict): wait = {'port': wait}
+    try: port, timeout = int(self.expand(wait['port'])), \
+                         float(self.expand(wait.get('timeout', 60)))
+    except (KeyError, ValueError):
+      raise SBError('"wait-port" requires a port or {port, timeout}')
+
+    child = os.fork()
+    if child == 0:
+      code = 1
+      try:
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if self.holder is not None:
+          os.setns(self.holder, os.CLONE_NEWUSER | os.CLONE_NEWNET)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+          try:
+            socket.create_connection(('localhost', port), 1).close()
+            code = 0
+            break
+          except OSError: time.sleep(0.1)
+      finally: os._exit(code)
+
+    self.log(f'Waiting for port {port}')
+    if os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]):
+      raise SBError(f'Port {port} not ready after {timeout:g} seconds')
+
+
   def start_net(self, pid):
     '''Configure the holder's network.'''
     ns = f'/proc/{pid}/ns'
@@ -1440,6 +1472,7 @@ class SBX:
     self.setup_x11() # Last, so errors above don't leave a cookie unrevoked
     self.watch_sandbox()
     self.setup_net() # Configured before bwrap starts
+    self.wait_port()
     self.setup_cgroup() # After the helpers, which stay outside the run's
 
     # Die with parent, always with a cgroup, sbx enforces its time limits
@@ -1837,6 +1870,7 @@ class SBX:
     if hasattr(self.args, 'name'):
       os.environ['SANDBOX']        = self.args.name
       os.environ['SANDBOX_HOME']   = self.expand(SANDBOX_HOME)
+      os.environ['SANDBOX_BASE']   = os.environ['SANDBOX_HOME'] # Containers'
       os.environ['SANDBOX_CONFIG'] = self.expand(SANDBOX_CONFIG)
       os.environ['APP_NAME']       = f'{APP_BASE}.{self.args.name}'
 

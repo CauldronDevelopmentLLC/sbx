@@ -11,6 +11,10 @@ contain:
 - ``rules``   - Named lists of actions, see *Actions*.  If the first item is a
   string, it is the rule's help shown by ``sbx list-rules``.
 - ``containers`` - Sandboxes run together, see *Containers*.
+- ``wait-port`` - ``<port>`` or ``{port: <port>, timeout: <seconds>}``, wait
+  until a TCP port on ``localhost`` accepts connections before starting, e.g.
+  for a container to wait for another's server.  Fails after ``timeout``, 60
+  seconds by default.
 - ``create-hook``, ``pre-hook``, ``post-hook``, ``update-hook``,
   ``delete-hook`` - See *Hooks*.
 
@@ -83,7 +87,7 @@ After copying a home from another install, choose its profile once with e.g.
 
 ``containers`` runs several sandboxes together, as one, e.g. a web app's
 server and a browser.  Each container is a config of its own, with the
-sandbox's ``use`` and rules, a home in ``<sandbox home>/<container>`` and
+sandbox's ``use`` and rules, a home in ``$SANDBOX_BASE/<container>`` and
 ``SANDBOX`` set to ``<sandbox>/<container>``.  Every sandbox made from a
 template gets its own set:
 
@@ -97,6 +101,7 @@ containers:
   browser:
     imports: [brave]
     command: [/opt/brave/brave, http://localhost:8080]
+    wait-port: 8080 # Until the server is ready
 ```
 
 ```sh
@@ -134,8 +139,10 @@ is ``/etc/skel``.
 ## Variables
 
 Strings may reference environment variables, ``$NAME`` or ``${NAME}``, and
-``~``.  sbx sets ``SANDBOX``, ``SANDBOX_HOME``, ``SANDBOX_CONFIG``,
-``SANDBOX_ROOT``, ``APP_NAME`` (``org.sbx.<sandbox>``), ``HOME_IMAGE``, from
+``~``.  sbx sets ``SANDBOX``, ``SANDBOX_HOME``, ``SANDBOX_BASE``, the
+sandbox's home, which holds its containers' homes, else ``SANDBOX_HOME``,
+``SANDBOX_CONFIG``, ``SANDBOX_ROOT``, ``APP_NAME`` (``org.sbx.<sandbox>``),
+``HOME_IMAGE``, from
 ``home``, ``SBX_LIB``, where sbx's templates and images are installed, e.g.
 ``/usr/local/lib/sbx``, and ``SBX_IMAGES``, ``~/.local/share/sbx/images``.
 They are not passed to the sandbox unless set with ``env``.
