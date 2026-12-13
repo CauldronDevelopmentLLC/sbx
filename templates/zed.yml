@@ -1,0 +1,43 @@
+# Zed.  Sandboxes made from this template share one read-only install,
+# installed on the first run and updated with "sbx update".  Extensions and
+# language servers are per sandbox.  Add "cwd" to "use" for the current
+# directory.
+use: [private-home, gui, gpu, userns, _local]
+command: [/opt/zed/bin/zed]
+imports: [global]
+update-hook: |
+  app=zed
+  . "$SBX_LIB/app.sh"
+
+  asset=zed-linux-$(arch x86_64 aarch64).tar.gz
+  info=$(curl -fsS --proto =https \
+    https://api.github.com/repos/zed-industries/zed/releases/latest |
+    python3 -c '
+  import json, sys
+  release = json.load(sys.stdin)
+  asset = next(a for a in release["assets"] if a["name"] == sys.argv[1])
+  print(release["tag_name"].removeprefix("v"), asset["browser_download_url"],
+        asset["digest"].removeprefix("sha256:"))' "$asset")
+  read -r version url sha <<< "$info"
+
+  check "$version"
+
+  # Zed publishes no checksum for the archive, GitHub's digest guards against
+  # corruption
+  fetch "$url"
+  log "Verifying"
+  echo "$sha  $tmp/$asset" | sha256sum -c --quiet
+
+  log "Unpacking"
+  mkdir "$tmp/unpacked"
+  tar -xzf "$tmp/$asset" -C "$tmp/unpacked"
+  activate "$version" "$(root "$tmp/unpacked")"
+rules:
+  _local:
+    - >-
+      The shared Zed install, read-only.  "userns" lets Zed's agent run
+      commands in its own bwrap sandbox.  The sandbox outlives the "zed"
+      command, which returns once the window opens.
+    - bind: {image: zed, dst: /opt/zed}
+    - die-with-parent: false
+    - env: {ZED_UPDATE_EXPLANATION: 'Zed is updated with "sbx update".'}
