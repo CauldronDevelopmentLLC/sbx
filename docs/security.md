@@ -46,6 +46,12 @@ ports, e.g. a VPN's subnet, but not the host's addresses.
 ``host-port`` forwards ports on the sandbox's ``localhost`` to the host's, so
 it can reach services listening there on those ports.
 
+[Containers](configuration.md#containers) share their network, including
+loopback and abstract Unix sockets.  A container can bind an X11 display's
+abstract socket, ``@/tmp/.X11-unix/X<n>``, which X clients try first, and so
+receive the X11 connections of the other containers.  Give containers which
+must not see each other's windows or input separate sandboxes.
+
 ``listen-port`` exposes ports of the sandbox on the host's ``127.0.0.1``,
 where anything on the host, including other sandboxes with ``host-port``, can
 connect to them.  Connections arrive on the sandbox's loopback, so servers

@@ -29,5 +29,6 @@ root:
 check:
 	tests/sbx-x11
 	tests/sbx-limits
+	tests/sbx-containers
 
 .PHONY: install uninstall root check

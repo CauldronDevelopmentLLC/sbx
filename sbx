@@ -16,6 +16,8 @@ import ctypes
 import socket
 import termios
 import json
+import pickle
+import traceback
 import ipaddress
 import signal
 import time
@@ -57,6 +59,9 @@ CGROUP_FILES   = {'cpuset': 'cpuset.cpus', 'cpu': 'cpu.max', # <controller>.*
                   'memory': 'memory.max', 'memory-high': 'memory.high',
                   'swap': 'memory.swap.max', 'pids': 'pids.max'}
 CGROUP_ROOT    = '/sys/fs/cgroup'
+NET_SETTINGS   = {'net': 'net', 'allow_net': 'allow-net', # Attribute -> action
+                  'host_ports': 'host-port', 'listen_ports': 'listen-port',
+                  'proxies': 'proxy'}
 
 
 class SBError(Exception): pass
@@ -179,6 +184,8 @@ class SBX:
     self.args             = args
     self.config           = {}
     self.origins          = {} # Config which set each key
+    self.containers       = {} # Name -> [(config, section)] in load order
+    self.net_pipes        = None # A container's, see share_net()
     self.uses             = [] # (config, rules) in load order
     self.local_uses       = []
     self.cmd_args         = []
@@ -197,6 +204,7 @@ class SBX:
     self.x11_allow        = set()
     self.portal_lock      = None
     self.net              = None
+    self.holder           = None # pidfd, see start_holder()
     self.allow_net        = set()
     self.host_ports       = set()
     self.listen_ports     = set()
@@ -263,6 +271,10 @@ class SBX:
     self.log(f'Loading config "{path}"')
 
     with open(path) as f: config = yaml.full_load(f) or {}
+    self.load_dict(config, npath)
+
+
+  def load_dict(self, config, npath):
     rules = config.get('rules', {})
 
     if not isinstance(rules, dict):
@@ -274,9 +286,9 @@ class SBX:
       raise SBError('"imports" is not a list')
 
     for imp in imports:
-      imp = self.resolve_config(imp, os.path.dirname(path))
+      imp = self.resolve_config(imp, os.path.dirname(npath))
       if os.path.normpath(imp) == npath:
-        raise SBError(f'"{path}" imports itself')
+        raise SBError(f'"{npath}" imports itself')
       self.load_config(imp)
 
     # Load rules (overwriting previous), those starting with _ are private
@@ -288,7 +300,31 @@ class SBX:
     for key, value in config.items():
       if key in ('imports', 'rules'): continue
       if key == 'use': self.uses.append((npath, value))
+      elif key == 'containers':
+        if not isinstance(value, dict) or \
+           not all(isinstance(c, dict) for c in value.values()):
+          raise SBError('"containers" is not a dictionary of configs')
+        for name, section in value.items():
+          if not name or '/' in name or name.startswith('.'):
+            raise SBError(f'Invalid container name "{name}"')
+          self.containers.setdefault(name, []).append((npath, section))
       else: self.config[key], self.origins[key] = value, npath
+
+
+  def container(self, name):
+    '''A container's sbx, with the sandbox's "use" and rules, then its
+    sections of "containers" in load order.  Its other keys, e.g. hooks, are
+    the sandbox's.'''
+    sbx = SBX(argparse.Namespace(**vars(self.args)))
+    sbx.load_local()
+    sbx.load_config(SANDBOX_CONFIG.replace('$SANDBOX', self.args.name))
+    sbx.config, sbx.origins = {}, {}
+    for npath, section in self.containers[name]: sbx.load_dict(section, npath)
+
+    sbx.args.name = os.environ['SANDBOX'] = f'{self.args.name}/{name}'
+    os.environ['SANDBOX_HOME'] = self.expand(SANDBOX_HOME)
+    os.environ['APP_NAME']     = f'{APP_BASE}.{self.args.name}.{name}'
+    return sbx
 
 
   def load_local(self):
@@ -821,19 +857,59 @@ class SBX:
       print('WARNING: Failed to revoke X11 cookie', file = sys.stderr)
 
 
+  def start_holder(self, wait):
+    '''A process owning the user and net namespaces bwrap joins, so the
+    network is configured before bwrap starts.  It lives until EOF on "wait",
+    when every process in the sandbox has exited, see watch_sandbox(), and
+    pasta exits with it.'''
+    r, w = os.pipe()
+    uid, gid = os.getuid(), os.getgid()
+
+    pid = os.fork()
+    if pid == 0:
+      try:
+        os.setsid() # Not stopped by the terminal's SIGINT
+        os.close(r)
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+        for name, data in (('uid_map', f'{uid} {uid} 1'), ('setgroups', 'deny'),
+                           ('gid_map', f'{gid} {gid} 1')):
+          with open(f'/proc/self/{name}', 'w') as f: f.write(data)
+        os.write(w, b'x')
+        os.closerange(0, wait) # Holds no pipes the run waits on
+        os.closerange(wait + 1, os.sysconf('SC_OPEN_MAX'))
+        while os.read(wait, 4096): pass # EOF
+      except OSError as e: os.write(w, str(e).encode())
+      finally: os._exit(0)
+
+    os.close(w)
+    msg = os.read(r, 4096)
+    os.close(r)
+    if msg != b'x':
+      raise SBError(f'Failed to create network namespace: {msg.decode()}')
+
+    self.holder = os.pidfd_open(pid)
+    return pid
+
+
+  def share_net(self):
+    '''A container sends its network settings to the sandbox's sbx, which
+    checks they match the other containers' and starts the network, see
+    run_containers(), and gets the holder's PID, 0 for the host's network.'''
+    self.net = self.net or 'isolated'
+    w, r = self.net_pipes
+    with open(w, 'wb') as f:
+      pickle.dump(tuple(getattr(self, key) for key in NET_SETTINGS), f)
+    pid = os.read(r, 64)
+    os.close(r)
+    if not pid: os._exit(1) # The sandbox's sbx reports why
+    if int(pid): self.holder = os.pidfd_open(int(pid))
+
+
   def setup_net(self):
     self.net = self.net or 'isolated'
     if self.net == 'host': return
-    self.cmd_args.append('--unshare-net')
+    if self.holder is None: self.start_net(self.start_holder(self.sync_r))
     if self.net == 'none': return
-    self.allow_proxies()
-
-    # bwrap waits on --block-fd until start_net() has configured the network
-    self.net_info, info_w   = os.pipe()
-    block_r, self.net_block = os.pipe()
-    self.net_fds = (info_w, block_r)
-    for fd in self.net_fds: os.set_inheritable(fd, True)
-    self.cmd_args.extend(('--info-fd', f'{info_w}', '--block-fd', f'{block_r}'))
 
     # DNS via pasta, the host's resolver may be on a blocked network
     try:
@@ -843,6 +919,37 @@ class SBX:
     conf += f'nameserver {DNS_FORWARD}\n'
     self.cmd_args.extend(
       ('--ro-bind', self.state_file('resolv.conf', conf), '/etc/resolv.conf'))
+
+
+  def start_net(self, pid):
+    '''Configure the holder's network.'''
+    ns = f'/proc/{pid}/ns'
+    ip = ['nsenter', f'--user={ns}/user', f'--net={ns}/net',
+          '--preserve-credentials', '--keep-caps', 'ip']
+
+    try:
+      if self.net == 'none':
+        subprocess.run(ip + ['link', 'set', 'lo', 'up'], check = True)
+        return
+
+      self.allow_proxies()
+      ports  = ','.join(sorted(self.host_ports)) or 'none'
+      listen = ','.join(sorted(self.listen_ports))
+      listen = f'127.0.0.1/{listen}' if listen else 'none' # Host loopback only
+
+      subprocess.run(
+        ['pasta', '--config-net', '--quiet', '--userns', f'{ns}/user',
+         '--map-host-loopback', 'none', '--map-guest-addr', 'none',
+         '--host-lo-to-ns-lo', # listen-port reaches servers on 127.0.0.1
+         '--dns-forward', DNS_FORWARD, '-t', listen, '-u', 'none', '-T', ports,
+         '-U', 'none', str(pid)], check = True)
+
+      for version, rules in self.net_rules().items():
+        subprocess.run(ip + [f'-{version}', '-batch', '-'], input = rules,
+                       text = True, check = True)
+
+    except (OSError, subprocess.CalledProcessError) as e:
+      raise SBError(f'Failed to set up network: {e}')
 
 
   def allow_proxies(self):
@@ -884,49 +991,6 @@ class SBX:
     for net in BLOCKED_NETS: add(200, 'prohibit', net)
 
     return rules
-
-
-  def start_net(self):
-    for fd in self.net_fds: os.close(fd)
-    with open(self.net_info) as f: info = f.read()
-    if not info: return # bwrap failed and reports why
-    pid    = json.loads(info)['child-pid']
-    try: pidfd = os.pidfd_open(pid)
-    except ProcessLookupError: return # Likewise
-    ports  = ','.join(sorted(self.host_ports)) or 'none'
-    listen = ','.join(sorted(self.listen_ports))
-    listen = f'127.0.0.1/{listen}' if listen else 'none' # Host loopback only
-
-    try:
-      # The sandbox runs in a user namespace nested in the network's owner
-      with open(f'/proc/{pid}/ns/net') as net:
-        owner = fcntl.ioctl(net, NS_GET_USERNS)
-      userns = f'/proc/{os.getpid()}/fd/{owner}'
-
-      subprocess.run(
-        ['pasta', '--config-net', '--quiet', '--userns', userns,
-         '--map-host-loopback', 'none', '--map-guest-addr', 'none',
-         '--host-lo-to-ns-lo', # listen-port reaches servers on 127.0.0.1
-         '--dns-forward', DNS_FORWARD, '-t', listen, '-u', 'none', '-T', ports,
-         '-U', 'none', str(pid)], check = True)
-
-      for version, rules in self.net_rules().items():
-        subprocess.run(
-          ['nsenter', f'--user={userns}', f'--net=/proc/{pid}/ns/net',
-           '--preserve-credentials', '--keep-caps', 'ip', f'-{version}',
-           '-batch', '-'], input = rules, text = True, check = True)
-
-      os.close(owner)
-
-    except (OSError, subprocess.CalledProcessError) as e:
-      if select.select([pidfd], [], [], 0)[0]: return # bwrap reports why
-      # Never run partially configured
-      signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-      raise SBError(f'Failed to set up network: {e}')
-    finally: os.close(pidfd)
-
-    os.write(self.net_block, b'x')
-    os.close(self.net_block)
 
 
   def start_helper(self, name, args, log, keep = ()):
@@ -1024,7 +1088,7 @@ class SBX:
       self.remove_stale_cgroups(parent)
     else: parent = self.start_scope(controllers)
 
-    path = f'{parent}/{self.args.name}.{os.getpid()}'
+    path = f'{parent}/{self.args.name.replace('/', '.')}.{os.getpid()}'
     try: os.mkdir(path)
     except FileExistsError: # Stale, no other running sbx can have this PID
       try:
@@ -1258,6 +1322,92 @@ class SBX:
     self.require_config()
     self.load_local()
     self.load_config(SANDBOX_CONFIG)
+    if self.containers: self.run_containers()
+    else: self.run_sandbox()
+
+
+  def run_containers(self):
+    '''Run each container in its own sbx, sharing one network.  The run ends
+    when all have exited, with the first non-zero exit code in their order.'''
+    if self.args.command or self.args.args or self.args.usage:
+      raise SBError('--command, --usage and arguments need a sandbox without '
+                    '"containers"')
+
+    rc = self.run_hook('pre-hook')
+    if rc != 0: sys.exit(rc)
+
+    # Held by the containers' sbx and their watch_sandbox(), see start_holder()
+    hold_r, hold_w = os.pipe()
+    children, fds = [], [hold_r] # fds: held here, closed in the children
+
+    for name in self.containers:
+      settings_r, settings_w = os.pipe()
+      pid_r, pid_w = os.pipe()
+      child = os.fork()
+      if child == 0:
+        code = 1
+        try:
+          for fd in fds + [settings_r, pid_w]: os.close(fd)
+          libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+          sbx = self.container(name)
+          sbx.net_pipes = settings_w, pid_r
+          sbx.run_sandbox()
+        except SystemExit as e: code = e.code
+        except SBError as e:
+          print(f'ERROR: Container "{name}": {e}.', file = sys.stderr)
+        except Exception: traceback.print_exc()
+        finally:
+          sys.stdout.flush()
+          os._exit(code)
+
+      os.close(settings_w)
+      os.close(pid_r)
+      fds += [settings_r, pid_w]
+      children.append((name, child, settings_r, pid_w))
+
+    # The network, once the containers' settings match
+    settings = []
+    for _, _, r, _ in children:
+      with open(r, 'rb') as f: data = f.read()
+      if not data: sys.exit(1) # The container reported why
+      settings.append(pickle.loads(data))
+
+    def fmt(key, value):
+      if key == 'net': return value
+      if key == 'allow_net': value = (f'{n}:{p}' if p else n for n, p in value)
+      return ', '.join(sorted(map(str, value))) or 'none'
+
+    for (name, *_), other in zip(children[1:], settings[1:]):
+      for key, a, b in zip(NET_SETTINGS, settings[0], other):
+        if a != b:
+          raise SBError(f'Containers "{children[0][0]}" and "{name}" share '
+                        f'a network but differ in "{NET_SETTINGS[key]}": '
+                        f'{fmt(key, a)} and {fmt(key, b)}')
+
+    for key, value in zip(NET_SETTINGS, settings[0]): setattr(self, key, value)
+    pid = 0
+    if self.net != 'host': self.start_net(pid := self.start_holder(hold_r))
+    os.close(hold_r)
+    for _, _, r, w in children:
+      os.write(w, str(pid).encode())
+      os.close(w)
+
+    # Wait for all, SIGTERM or SIGINT stops them
+    def stop(*_):
+      for _, child, *_ in children:
+        try: os.kill(child, signal.SIGTERM)
+        except ProcessLookupError: pass
+    for sig in (signal.SIGTERM, signal.SIGINT): signal.signal(sig, stop)
+
+    codes = [os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+             for _, child, *_ in children]
+    exit_code = next((128 - c if c < 0 else c for c in codes if c), 0)
+
+    rc = self.run_hook('post-hook', {'SANDBOX_EXIT_CODE': str(exit_code)})
+    sys.exit(rc if rc != 0 else exit_code)
+
+
+  def run_sandbox(self):
     os.environ['HOME_IMAGE'] = self.config.get('home', 'skel')
 
     # Pre-run hook
@@ -1283,12 +1433,13 @@ class SBX:
     # Apply rules
     for origin, rules in self.uses + self.local_uses:
       self.apply_rule(rules, origin)
+    if self.net_pipes: self.share_net()
     self.setup_seccomp()
     self.sync_r, self.sync_w = os.pipe() # See watch_sandbox()
     self.setup_portal()
     self.setup_x11() # Last, so errors above don't leave a cookie unrevoked
     self.watch_sandbox()
-    self.setup_net() # After watch_sandbox()'s fork, which would hold the pipes
+    self.setup_net() # Configured before bwrap starts
     self.setup_cgroup() # After the helpers, which stay outside the run's
 
     # Die with parent, always with a cgroup, sbx enforces its time limits
@@ -1311,7 +1462,12 @@ class SBX:
         libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
         if os.getppid() != parent: os._exit(1)
       if os.read(go_r, 1) != b'x': os._exit(1) # Not in its cgroup
-      os.execvp(cmd[0], cmd)
+      try:
+        if self.holder is not None:
+          os.setns(self.holder, os.CLONE_NEWUSER | os.CLONE_NEWNET)
+        os.execvp(cmd[0], cmd)
+      except OSError as e: print(f'ERROR: {e}', file = sys.stderr)
+      finally: os._exit(1)
 
     # Into the run's cgroup before bwrap starts, so nothing escapes its limits
     os.close(go_r)
@@ -1323,7 +1479,6 @@ class SBX:
     os.write(go_w, b'x')
     os.close(go_w)
 
-    if self.net == 'isolated': self.start_net()
     if self.cgroup: exit_code = self.supervise(child)
     else: exit_code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
 
@@ -1487,11 +1642,20 @@ class SBX:
 
 
   def update(self):
+    '''The sandbox's update-hook, or each container's.'''
     self.require_config()
     self.load_config(SANDBOX_CONFIG)
-    if not self.config.get('update-hook'):
+    updated = False
+
+    for sbx in map(self.container, self.containers) if self.containers else \
+        [self]:
+      if not sbx.config.get('update-hook'): continue
+      updated = True
+      rc = sbx.run_hook('update-hook')
+      if rc != 0: sys.exit(rc)
+
+    if not updated:
       raise SBError(f'Sandbox "{self.args.name}" has no "update-hook"')
-    sys.exit(self.run_hook('update-hook'))
 
 
   def rename(self):
@@ -1499,7 +1663,7 @@ class SBX:
     if not new or '/' in new or new.startswith('.'):
       raise SBError(f'Invalid sandbox name "{new}"')
     self.require_config()
-    if any(name == old for name, _ in self.running()):
+    if any(name.split('/')[0] == old for name, _ in self.running()):
       raise SBError(f'Sandbox "{old}" is running')
 
     moves = []
@@ -1633,14 +1797,18 @@ class SBX:
 
     # Skip namespaces already joined, e.g. the host's network
     ino  = lambda fd: os.fstat(fd).st_ino
+    new  = lambda kind: ino(ns[kind]) != os.stat(f'/proc/self/ns/{kind}').st_ino
     join = [(ns[kind], flag) for kind, flag in (
       ('ipc', os.CLONE_NEWIPC), ('uts', os.CLONE_NEWUTS),
-      ('net', os.CLONE_NEWNET), ('pid', os.CLONE_NEWPID),
-      ('mnt', os.CLONE_NEWNS))
-            if ino(ns[kind]) != os.stat(f'/proc/self/ns/{kind}').st_ino]
+      ('pid', os.CLONE_NEWPID), ('mnt', os.CLONE_NEWNS)) if new(kind)]
     if ino(ns['user']) != ino(owner): join.append((ns['user'],
                                                    os.CLONE_NEWUSER))
 
+    # The network's owner, the holder's, is the parent of bwrap's, see
+    # start_holder()
+    if new('net'):
+      os.setns(fcntl.ioctl(ns['net'], NS_GET_USERNS), os.CLONE_NEWUSER)
+      os.setns(ns['net'], os.CLONE_NEWNET)
     os.setns(owner, os.CLONE_NEWUSER) # Grants the rights to join the others
     for fd, flag in join: os.setns(fd, flag)
 

@@ -10,6 +10,7 @@ contain:
   *Images*.
 - ``rules``   - Named lists of actions, see *Actions*.  If the first item is a
   string, it is the rule's help shown by ``sbx list-rules``.
+- ``containers`` - Sandboxes run together, see *Containers*.
 - ``create-hook``, ``pre-hook``, ``post-hook``, ``update-hook``,
   ``delete-hook`` - See *Hooks*.
 
@@ -77,6 +78,48 @@ downloads before unpacking them and never run anything downloaded.
 Firefox based browsers, e.g. Floorp, keep a default profile per install path.
 After copying a home from another install, choose its profile once with e.g.
 ``sbx run floorp -- --ProfileManager``.
+
+## Containers
+
+``containers`` runs several sandboxes together, as one, e.g. a web app's
+server and a browser.  Each container is a config of its own, with the
+sandbox's ``use`` and rules, a home in ``<sandbox home>/<container>`` and
+``SANDBOX`` set to ``<sandbox>/<container>``.  Every sandbox made from a
+template gets its own set:
+
+```yaml
+imports: [global]
+use: [private-home]
+containers:
+  server:
+    use: [cli]
+    command: [npm, run, dev]
+  browser:
+    imports: [brave]
+    command: [/opt/brave/brave, http://localhost:8080]
+```
+
+```sh
+sbx create shop1 -t myapp
+sbx run shop1               # Starts both
+sbx enter shop1/server
+```
+
+The containers share one network namespace, so they reach each other on
+``localhost``, and each has its own mounts, processes, D-Bus, X11, portals and
+syscall filter.  A network can't differ between them, so sbx refuses to run if
+their ``net``, ``allow-net``, ``host-port``, ``listen-port`` or ``proxy``
+differ.  Give such rules to all, in the sandbox's ``use``.  See also
+[Network](security.md#network).
+
+A sandbox's config may add to a container of its template, with a section of
+the same name.  The containers start in order.  When one exits the others keep
+running, and the run ends when all have exited, with the first non-zero exit
+code in their order.  SIGTERM or SIGINT stops them all.  The sandbox's
+``pre-hook`` and ``post-hook`` run once, around all containers, and each
+container's around its command.
+``sbx update`` runs each container's ``update-hook``.  ``--command``,
+``--usage`` and arguments are not supported.
 
 ## Images
 

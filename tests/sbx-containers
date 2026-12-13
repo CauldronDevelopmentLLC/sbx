@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+'''Tests of sbx's "containers": several sandboxes run together, sharing one
+network.'''
+
+import os, sys, json, time, signal, subprocess, tempfile
+
+SBX  = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sbx')
+NAME = 'sbx-containers-test'
+
+tmp = tempfile.mkdtemp(prefix = 'sbx-containers-')
+os.environ['XDG_CONFIG_HOME'], os.environ['XDG_DATA_HOME'] = f'{tmp}/config', f'{tmp}/data'
+CONFIG = f'{tmp}/config/sbx/containers/{NAME}/config.yml'
+HOME   = f'{tmp}/data/sbx/containers/{NAME}'
+os.makedirs(os.path.dirname(CONFIG))
+
+fails = 0
+def check(name, ok, detail = ''):
+  global fails
+  fails += not ok
+  print(f'{"PASS" if ok else "FAIL"} {name}' + ('' if ok else f' {detail}'))
+
+def write(containers, use = ('common', 'private-home'), **keys):
+  config = {'imports': ['global'], 'use': list(use), 'containers': containers, **keys}
+  with open(CONFIG, 'w') as f: json.dump(config, f) # YAML
+
+def bash(script, **keys): return {'command': ['bash', '-c', script], **keys}
+
+def sbx(*args, **kw):
+  return subprocess.run([SBX, *args], capture_output = True, text = True, timeout = 120, **kw)
+
+def start(*args):
+  return subprocess.Popen([SBX, 'run', NAME, *args], stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
+
+def wait_for(cond, timeout = 10):
+  end = time.monotonic() + timeout
+  while not cond():
+    if end < time.monotonic(): return False
+    time.sleep(0.05)
+  return True
+
+def running(): return [l.split()[1] for l in sbx('ps').stdout.splitlines()[1:] if l.split()[1].startswith(NAME)]
+
+SERVER = 'echo hi > ~/index.html; cd ~ && exec python3 -m http.server --bind 127.0.0.1 8000 >/dev/null 2>&1'
+CLIENT = 'for i in $(seq 100); do curl -sf localhost:8000/ && break; sleep 0.1; done'
+
+try:
+  for net in ('isolated', 'none'):
+    write({'server': bash(SERVER), 'client': bash(CLIENT)}, use = ('common', 'private-home', f'_{net}'),
+          rules = {f'_{net}': [{'net': net}]})
+    p = start()
+    ok = wait_for(lambda: os.path.exists(f'{HOME}/server/index.html'))
+    try: out = p.stdout.readline()
+    finally: p.send_signal(signal.SIGTERM)
+    p.communicate(timeout = 30)
+    check(f'net {net}: client reaches server on localhost', ok and out == 'hi\n', (out, p.returncode))
+
+  write({'a': bash('echo $SANDBOX > ~/name; echo a > /tmp/mark; touch ~/a; sleep 1'),
+         'b': bash('sleep 0.5; echo $SANDBOX > ~/name; test -e /tmp/mark && echo seen; '
+                   'exit 3')},
+        **{'pre-hook': 'echo pre $SANDBOX', 'post-hook': 'echo post $SANDBOX $SANDBOX_EXIT_CODE'})
+  r = sbx('run', NAME)
+  names = [open(f'{HOME}/{c}/name').read().strip() for c in ('a', 'b')]
+  check('own homes and names', names == [f'{NAME}/a', f'{NAME}/b'] and not os.path.exists(f'{HOME}/b/a'), names)
+  check('own mount namespaces', 'seen' not in r.stdout, r.stdout)
+  check('hooks run once, with the exit code', r.stdout.startswith(f'pre {NAME}\n') and
+        r.stdout.endswith(f'post {NAME} 3\n') and r.stdout.count('pre ') == 1, r.stdout)
+  check('first non-zero exit code', r.returncode == 3, (r.returncode, r.stderr))
+
+  write({'a': bash('exit 5'), 'b': bash('exit 6')})
+  r = sbx('run', NAME)
+  check('exit code in container order', r.returncode == 5, (r.returncode, r.stderr))
+
+  write({'short': bash('true'), 'long': bash('sleep 1; touch ~/done')})
+  r = sbx('run', NAME)
+  check('one exiting leaves the others running', r.returncode == 0 and os.path.exists(f'{HOME}/long/done'),
+        (r.returncode, r.stderr))
+
+  write({'a': bash('sleep 30'), 'b': bash('sleep 30')})
+  p = start()
+  ok = wait_for(lambda: sorted(running()) == [f'{NAME}/a', f'{NAME}/b'])
+  check('sbx ps lists each container', ok, running())
+  r = sbx('enter', f'{NAME}/b', '--', 'sh', '-c', 'echo $SANDBOX; readlink /proc/self/ns/net')
+  a = sbx('enter', f'{NAME}/a', '--', 'readlink', '/proc/self/ns/net')
+  check('sbx enter a container', r.stdout.split()[:1] == [f'{NAME}/b'], (r.stdout, r.stderr))
+  check('one network namespace', r.stdout.split()[1:] == a.stdout.split() != [], (r.stdout, a.stdout))
+  p.send_signal(signal.SIGTERM)
+  p.communicate(timeout = 30)
+  check('SIGTERM to sbx stops all', p.returncode == 128 + signal.SIGTERM and wait_for(lambda: not running()),
+        (p.returncode, running()))
+
+  write({'a': bash('touch ~/started'), 'b': bash('true', use = ['cups'])})
+  r = sbx('run', NAME)
+  check('different network settings refused', r.returncode == 1 and '"host-port": none and 631' in r.stderr and
+        not os.path.exists(f'{HOME}/a/started'), (r.returncode, r.stderr))
+
+  write({'a': bash('true'), 'b': bash('true', use = ['nonexistent'])})
+  r = sbx('run', NAME)
+  check('error in one container', r.returncode == 1 and 'Container "b": Unknown rule' in r.stderr, r.stderr)
+
+  write({'a': bash('true')})
+  r = sbx('run', NAME, '-C', 'true')
+  check('--command refused', r.returncode == 1 and '--command' in r.stderr, r.stderr)
+
+  write({'a': bash('true', **{'update-hook': 'echo update $SANDBOX'}), 'b': bash('true'),
+         'c': bash('true', **{'update-hook': 'echo update $SANDBOX'})})
+  r = sbx('update', NAME)
+  check('update runs each container\'s update-hook', r.returncode == 0 and
+        r.stdout == f'update {NAME}/a\nupdate {NAME}/c\n', (r.stdout, r.stderr))
+
+  with open(CONFIG, 'w') as f:
+    json.dump({'imports': ['../base.yml'], 'containers': {'b': {'use': ['_b'], 'rules': {'_b': [{'env': {'B': 'x'}}]}}}}, f)
+  with open(f'{os.path.dirname(CONFIG)}/../base.yml', 'w') as f:
+    json.dump({'imports': ['global'], 'use': ['common', 'private-home'], 'rules': {'_top': [{'env': {'T': 'top'}}]},
+               'containers': {'a': bash('echo $T; exit 2', use = ['_top']), 'b': bash('echo $B')}}, f)
+  r = sbx('run', NAME)
+  check('sections merge, with their file\'s rules', r.returncode == 2 and sorted(r.stdout.split()) == ['top', 'x'],
+        (r.returncode, r.stdout, r.stderr))
+
+finally:
+  subprocess.run(['rm', '-rf', tmp])
+
+sys.exit(1 if fails else 0)

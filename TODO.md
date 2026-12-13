@@ -51,6 +51,17 @@ privileged protocols (`virtual-keyboard`, `wlr-screencopy`,
 a nested X server, e.g. Xwayland per sandbox, X11 applications would be
 isolated by construction rather than by sbx-x11's filtering.
 
+### X11 abstract sockets in containers
+Containers share a network namespace, so one can bind
+`@/tmp/.X11-unix/X<n>`, which libxcb tries before the socket file, and
+receive another's X11 connections.  Fix: bind each container's display's
+abstract name in the holder's namespace before its bwrap starts, choosing
+another display if taken, and pass the listening socket to `sbx-x11`.
+`trusted` and `untrusted`, which bind the host's socket, need a forwarder.
+
+### Restart one container
+`sbx run <sandbox>/<container>` while the sandbox runs, joining its network.
+
 ### sbx-x11 extension resources
 Requests of allowed extensions are checked against known opcodes, but not all
 check that the resources they change are the sandbox's, e.g. RENDER
