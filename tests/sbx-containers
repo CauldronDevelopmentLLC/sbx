@@ -113,14 +113,18 @@ try:
   r = sbx('run', NAME, '-C', 'true')
   check('--command refused', r.returncode == 1 and '--command' in r.stderr, r.stderr)
 
-  hook = {'update-hook': 'echo update $SANDBOX $SANDBOX_HOME $SANDBOX_BASE'}
+  hook = {'update-hook': 'echo update $SANDBOX', 'pre-hook': 'echo $SANDBOX_HOME $SANDBOX_BASE'}
   write({'a': bash('true', **hook), 'b': bash('true'), 'c': bash('true', **hook)})
   r = sbx('update', NAME)
   check('update runs each container\'s update-hook', r.returncode == 0 and
-        r.stdout == ''.join(f'update {NAME}/{c} {HOME}/{c} {HOME}\n' for c in 'ac'), (r.stdout, r.stderr))
+        r.stdout == ''.join(f'update {NAME}/{c}\n' for c in 'ac'), (r.stdout, r.stderr))
+  r = sbx('run', NAME)
+  check('SANDBOX_HOME and SANDBOX_BASE of containers', r.stdout == ''.join(f'{HOME}/{c} {HOME}\n' for c in 'ac'),
+        (r.stdout, r.stderr))
 
-  with open(CONFIG, 'w') as f: json.dump({'imports': ['global'], 'update-hook': 'echo $SANDBOX_HOME $SANDBOX_BASE'}, f)
-  r = sbx('update', NAME)
+  with open(CONFIG, 'w') as f:
+    json.dump({'imports': ['global'], 'use': ['common'], 'command': ['true'], 'pre-hook': 'echo $SANDBOX_HOME $SANDBOX_BASE'}, f)
+  r = sbx('run', NAME)
   check('SANDBOX_BASE is SANDBOX_HOME without containers', r.stdout == f'{HOME} {HOME}\n', (r.stdout, r.stderr))
 
   with open(CONFIG, 'w') as f:

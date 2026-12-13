@@ -73,7 +73,7 @@ On Debian, or the equivalent packages on other distributions:
 
     sudo apt-get install -y python3 python3-yaml python3-seccomp python3-gi \
       bubblewrap dbus-daemon xauth passt iproute2 xdg-desktop-portal-gtk \
-      libglib2.0-bin curl gpg unzip xz-utils
+      libglib2.0-bin curl gpg gpgv unzip xz-utils
     sudo make install
 
 ``util-linux`` 2.39 or later is needed.  ``make install`` installs ``sbx``,
@@ -112,8 +112,8 @@ a running sandbox, on the current terminal, with the same restrictions as
 the sandbox's processes.  It needs no privileges.  If several instances are
 running, give a PID from ``sbx ps``.
 
-``sbx update <name>`` runs the sandbox's ``update-hook``, e.g. to update the
-program a template installed.
+``sbx update <name>`` runs the sandbox's ``update-hook``, in a sandbox, e.g.
+to update the program a template installed.
 
 ``sbx rename <old> <new>`` renames a sandbox's config and home.  Files shared
 with it through the file dialog are not carried over.

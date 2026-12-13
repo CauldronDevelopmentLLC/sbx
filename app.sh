@@ -1,4 +1,4 @@
-# Sourced by templates' install scripts, which run on the host.  Downloads are
+# Sourced by templates' install scripts, run by update-hooks.  Downloads are
 # verified before they are unpacked and nothing downloaded is run.  Versions
 # are installed side by side in $SBX_IMAGES/$app, "current" points to the newest
 # and the previous one is kept for sandboxes still running it.

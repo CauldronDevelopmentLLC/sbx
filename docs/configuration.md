@@ -17,6 +17,7 @@ contain:
   seconds by default.
 - ``create-hook``, ``pre-hook``, ``post-hook``, ``update-hook``,
   ``delete-hook`` - See *Hooks*.
+- ``update-use`` - Rules to add to the ``update-hook``'s sandbox.
 
 Example, the complete config for the game
 [Mindustry](https://mindustrygame.github.io/) with the jar in the sandbox's
@@ -61,10 +62,10 @@ is.  ``-r`` and a command are added to the new config.  ``sbx template <name>
 <template>`` saves a sandbox's config directory as a template and its home as
 an image of the same name, which new sandboxes made from it are filled from.
 
-Those installed with sbx install their program on the host, as an image,
-with their ``update-hook`` and bind it read-only into each sandbox made from
-them.  Binding a missing image runs the ``update-hook``, so the program is
-installed on the first run:
+Those installed with sbx install their program as an image, with their
+``update-hook``, and bind it read-only into each sandbox made from them.
+Binding a missing image runs the ``update-hook``, so the program is installed
+on the first run:
 
 ```yaml
 use: [browser, private-home, _local]
@@ -149,7 +150,7 @@ They are not passed to the sandbox unless set with ``env``.
 
 ## Hooks
 
-Shell commands run on the host with ``bash -c``:
+Shell scripts, run with ``bash``:
 
 - ``create-hook`` - After ``sbx create``.
 - ``pre-hook``    - Before the command starts.
@@ -158,9 +159,23 @@ Shell commands run on the host with ``bash -c``:
   ``bind``.
 - ``delete-hook`` - Before ``sbx delete`` removes any files.
 
-Hooks get the variables above and the directory of the config defining the
-hook is prepended to ``PATH``, so scripts shipped with it can be called by
-name.  A non-zero exit code aborts the operation.
+The directory of the config defining the hook is prepended to ``PATH``, so
+scripts shipped with it can be called by name.  A non-zero exit code aborts
+the operation.
+
+The ``update-hook`` runs in a sandbox, as it handles downloads, with the
+``update`` rule and those in ``update-use``.  It may write only the images
+the config's rules bind, ``$SBX_IMAGES/<image>``, and reads ``$SBX_LIB``, and
+the directory of its config, ``$UPDATE_DIR``.  It gets ``SBX_LIB``,
+``SBX_IMAGES`` and ``SANDBOX``.  The other hooks run on the host, with the
+variables above, e.g. to set up a ``git worktree``.
+
+```yaml
+update-use: [_wheels] # pip install --target in the update-hook
+rules:
+  _wheels:
+    - bind: {path: ~/src/myapp/dist, dst: /wheels}
+```
 
 ```yaml
 pre-hook: setup.sh

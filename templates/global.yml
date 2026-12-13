@@ -90,6 +90,15 @@ rules:
     - tmp-overlay: {path: $HOME, image: $HOME_IMAGE}
     - use: [make-home]
 
+  update:
+    - >-
+      The sandbox update-hooks run in, which may write only the images their
+      config binds.  Add rules with "update-use".
+    - use: [common, tmp-home]
+    - env: [SBX_LIB, SBX_IMAGES]
+    - bind: $SBX_LIB
+    - bind: $UPDATE_DIR # The hook's config and scripts
+
   cli:
     - Enables typical Command Line Interface options.
     - use: [common, data-home, cwd]

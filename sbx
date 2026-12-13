@@ -92,6 +92,22 @@ def fork_and_write(data):
   return pr
 
 
+def fork_sbx(label, run):
+  '''Call run(), e.g. SBX.run_sandbox(), in a child, which exits with its
+  exit code.'''
+  child = os.fork()
+  if child == 0:
+    code = 1
+    try: run()
+    except SystemExit as e: code = e.code
+    except SBError as e: print(f'ERROR: {label}: {e}.', file = sys.stderr)
+    except Exception: traceback.print_exc()
+    finally:
+      sys.stdout.flush()
+      os._exit(code)
+  return child
+
+
 def display_in_use(num):
   with socket.socket(socket.AF_UNIX) as s:
     try: s.connect(f'\0/tmp/.X11-unix/X{num}')
@@ -186,6 +202,7 @@ class SBX:
     self.origins          = {} # Config which set each key
     self.containers       = {} # Name -> [(config, section)] in load order
     self.net_pipes        = None # A container's, see share_net()
+    self.late_args        = [] # bwrap arguments after the rules'
     self.uses             = [] # (config, rules) in load order
     self.local_uses       = []
     self.cmd_args         = []
@@ -485,9 +502,65 @@ class SBX:
     name = self.expand(name)
     try: return self.find_image(name)
     except SBError:
-      if self.run_hook('update-hook'):
+      if self.run_update():
         raise SBError(f'"update-hook" failed to install image "{name}"')
       return self.find_image(name)
+
+
+  def bound_images(self):
+    '''Images the rules used bind, found without applying them.'''
+    images, seen = set(), set()
+
+    def scan(actions, origin):
+      for action in actions:
+        if not isinstance(action, dict): continue
+        for name, params in action.items():
+          if name == 'use': use(params, origin)
+          elif name in ('ifdef', 'ifeq', 'ifneq'): scan(params, origin)
+          elif name == 'bind' and isinstance(params, dict) and \
+               'image' in params: images.add(self.expand(params['image']))
+
+    def use(rules, origin):
+      for rule in [rules] if isinstance(rules, str) else rules:
+        key = (origin, rule) if rule.startswith('_') else rule
+        if key in seen or key not in self.rules: continue
+        seen.add(key)
+        path, actions = self.rules[key]
+        scan(actions, path)
+
+    for origin, rules in self.uses + self.local_uses: use(rules, origin)
+    return images
+
+
+  def run_update(self):
+    '''Run the update-hook in a sandbox with the "update" rule and
+    "update-use", which may write only the images the rules bind.  Returns
+    the exit code.'''
+    hook = self.config.get('update-hook')
+    if not hook: return 0
+
+    args = dict(vars(self.args), command = None, args = [], usage = None,
+                cgroup_parent = None)
+    sbx  = SBX(argparse.Namespace(**args))
+    sbx.rules, sbx.local_uses = self.rules, self.local_uses
+    sbx.uses = [(None, 'update'), (self.origins.get('update-use'),
+                                   self.config.get('update-use', []))]
+    sbx.config = {'command': ['bash', '/run/update-hook']}
+    dir = os.environ['UPDATE_DIR'] = \
+      os.path.dirname(self.origins['update-hook'])
+
+    # Scripts next to the config can be called by name, as with other hooks
+    fd = fork_and_write(f'PATH={shlex.quote(dir)}:$PATH\n{hook}')
+    sbx.late_args = ['--file', f'{fd}', '/run/update-hook']
+    for name in sorted(self.bound_images()):
+      path = self.expand_path(f'{SANDBOX_IMAGES}/{name}')
+      os.makedirs(path, exist_ok = True)
+      sbx.late_args += ['--bind', path, path]
+
+    self.log('Running update-hook')
+    child = fork_sbx('update-hook', sbx.run_sandbox)
+    os.close(fd)
+    return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
 
 
   def copy_image(self, name, dst):
@@ -1375,23 +1448,14 @@ class SBX:
     for name in self.containers:
       settings_r, settings_w = os.pipe()
       pid_r, pid_w = os.pipe()
-      child = os.fork()
-      if child == 0:
-        code = 1
-        try:
-          for fd in fds + [settings_r, pid_w]: os.close(fd)
-          libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
-          sbx = self.container(name)
-          sbx.net_pipes = settings_w, pid_r
-          sbx.run_sandbox()
-        except SystemExit as e: code = e.code
-        except SBError as e:
-          print(f'ERROR: Container "{name}": {e}.', file = sys.stderr)
-        except Exception: traceback.print_exc()
-        finally:
-          sys.stdout.flush()
-          os._exit(code)
+      def run(name = name, fds = fds + [settings_r, pid_w]):
+        for fd in fds: os.close(fd)
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+        sbx = self.container(name)
+        sbx.net_pipes = settings_w, pid_r
+        sbx.run_sandbox()
 
+      child = fork_sbx(f'Container "{name}"', run)
       os.close(settings_w)
       os.close(pid_r)
       fds += [settings_r, pid_w]
@@ -1465,6 +1529,7 @@ class SBX:
     # Apply rules
     for origin, rules in self.uses + self.local_uses:
       self.apply_rule(rules, origin)
+    self.cmd_args += self.late_args
     if self.net_pipes: self.share_net()
     self.setup_seccomp()
     self.sync_r, self.sync_w = os.pipe() # See watch_sandbox()
@@ -1677,6 +1742,7 @@ class SBX:
   def update(self):
     '''The sandbox's update-hook, or each container's.'''
     self.require_config()
+    self.load_local()
     self.load_config(SANDBOX_CONFIG)
     updated = False
 
@@ -1684,7 +1750,7 @@ class SBX:
         [self]:
       if not sbx.config.get('update-hook'): continue
       updated = True
-      rc = sbx.run_hook('update-hook')
+      rc = sbx.run_update()
       if rc != 0: sys.exit(rc)
 
     if not updated:
