@@ -119,7 +119,8 @@ try:
   check('update runs each container\'s update-hook', r.returncode == 0 and
         r.stdout == ''.join(f'update {NAME}/{c}\n' for c in 'ac'), (r.stdout, r.stderr))
   r = sbx('run', NAME)
-  check('SANDBOX_HOME and SANDBOX_BASE of containers', r.stdout == ''.join(f'{HOME}/{c} {HOME}\n' for c in 'ac'),
+  # Containers start in parallel, their pre-hooks' output in any order
+  check('SANDBOX_HOME and SANDBOX_BASE of containers', sorted(r.stdout.splitlines()) == [f'{HOME}/{c} {HOME}' for c in 'ac'],
         (r.stdout, r.stderr))
 
   with open(CONFIG, 'w') as f:
