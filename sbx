@@ -897,7 +897,8 @@ class SBX:
       print('WARNING: No SSH_AUTH_SOCK, "ssh-agent" skipped', file = sys.stderr)
       return
     if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
-      raise SBError('"ssh-agent" requires a display for its dialogs')
+      print('WARNING: No display, "ssh-agent" refuses signing',
+            file = sys.stderr)
 
     dir  = f'{self.runtime_dir}/sbx/{self.args.name}'
     sock = f'{self.state}/ssh-agent' # Removed with the state on exit

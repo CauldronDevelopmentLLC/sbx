@@ -59,8 +59,10 @@ try:
   check('skipped without SSH_AUTH_SOCK', r.returncode == 0 and 'sock unset' in r.stdout and
         'No SSH_AUTH_SOCK' in r.stderr, (r.stdout, r.stderr))
 
-  r = run('true', DISPLAY = '', WAYLAND_DISPLAY = '')
-  check('needs a display', r.returncode != 0 and 'requires a display' in r.stderr, r.stderr)
+  r = run('ssh-add -L > /tmp/k.pub; echo hi > /tmp/m; ssh-keygen -Y sign -f /tmp/k.pub -n test /tmp/m || echo refused',
+          DISPLAY = '', WAYLAND_DISPLAY = '')
+  check('without a display signing is refused', r.returncode == 0 and 'refused' in r.stdout and
+        'No display' in r.stderr, (r.stdout, r.stderr))
 
 finally:
   for p in procs: p.terminate()

@@ -10,11 +10,11 @@ allow once, or allow or deny all for some minutes, which covers every key and
 server.  One dialog is shown at a time, other requests wait for its answer.  A
 plain deny also refuses those waiting.  The server is named if the host's
 agent verified the client's session-bind, the request is for that session and
-the server's key is in known_hosts.  Tests: tests/sbx-ssh.
+the server's key is in known_hosts.  Without a display signing is refused.
+Tests: tests/sbx-ssh.
 '''
 
 import os
-import sys
 import time
 import base64
 import socket
@@ -95,8 +95,9 @@ def send_msg(sock, msg): sock.sendall(struct.pack('>I', len(msg)) + msg)
 
 
 class Proxy:
-  def __init__(self, name, agent, verbose):
+  def __init__(self, name, agent, display, verbose):
     self.name, self.agent, self.verbose = name, agent, verbose
+    self.display     = display # Without, signing is refused
     self.comments    = {} # Key blob -> comment
     self.lock        = threading.Lock() # One dialog at a time
     self.minutes     = 10 # The last chosen
@@ -155,6 +156,10 @@ class Proxy:
 
 
   def approve(self, key, host):
+    if not self.display:
+      print('Signing refused, no display for the dialog', flush = True)
+      return False
+
     start = time.monotonic()
 
     with self.lock:
@@ -241,8 +246,7 @@ def main():
   parser.add_argument('--verbose', action = 'store_true')
   args = parser.parse_args()
 
-  if not Gtk.init_check()[0]: sys.exit('Cannot open the display')
-  proxy = Proxy(args.name, args.agent, args.verbose)
+  proxy = Proxy(args.name, args.agent, Gtk.init_check()[0], args.verbose)
 
   server = socket.socket(socket.AF_UNIX)
   os.umask(0o077)

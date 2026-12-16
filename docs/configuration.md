@@ -357,7 +357,8 @@ sbx's environment.  Connections to the proxies are allowed, see
 ### ``ssh-agent: <bool>``
 Give the sandbox the host's ssh-agent, at ``$XDG_RUNTIME_DIR/ssh-agent``,
 through ``sbx-ssh-agent``, see [SSH agent](security.md#ssh-agent).  Skipped
-with a warning without ``SSH_AUTH_SOCK``.  Needs a display for its dialogs.
+with a warning without ``SSH_AUTH_SOCK``.  Without a display, signing is
+refused, with a warning.
 
 ### ``symlink: [<target>, <path>]``
 Create a symlink, e.g. ``symlink: [usr/bin, /bin]``.
