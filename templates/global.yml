@@ -55,6 +55,12 @@ rules:
       "proxy: http://proxy:3128" in local.yml.
     - proxy: true
 
+  ssh:
+    - >-
+      Use the host's ssh-agent.  Each use of a key is approved in a dialog on
+      the host, once or for some minutes.  Keys cannot be added or removed.
+    - ssh-agent: true
+
   downloads:
     - Bind the user's Downloads directory.
     - bind: {path: $HOME/Downloads, read-write: true}

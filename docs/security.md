@@ -198,13 +198,32 @@ compositor's socket unfiltered, so sandboxes get these.  Filtering needs a
 ``security-context-v1`` socket per sandbox, which is not implemented yet.
 X11 applications under Xwayland share one X server, see *X11*.
 
+## SSH agent
+
+The ``ssh`` rule gives a sandbox the host's ssh-agent through
+``sbx-ssh-agent``, which lets it list keys and sign, but not add, remove or
+lock keys.  Each signature needs approval in a dialog on the host, which names
+the sandbox, the key and, if known, the server:
+
+- *Deny* or *Allow once* - This request.  *Deny* also refuses requests waiting
+  for the dialog.
+- *Deny for N min* or *Allow all for N min* - Every key and server, without
+  asking, until the time is up.  N defaults to the last one chosen.
+
+One dialog is shown at a time and stays until answered, so ssh waits for it.
+The server is named only if the host's agent verified the session it is for
+and its key is in ``known_hosts``, not hashed.  An approved signature lets the
+sandbox log in and do anything the key allows on that server.  Each container
+and run has its own agent and approval.  Servers must be reachable, see
+*Network*.  ``ssh-agent.log`` is in ``$XDG_RUNTIME_DIR/sbx/<sandbox>/``.
+
 ## Limitations
 
 - Files a sandbox writes are untrusted wherever else they are used.
 - Sandboxes share the host's kernel.  A kernel or driver bug can be a way
   out, see also ``userns`` and ``gpu``.
-- ``sbx-x11`` and ``sbx-portal`` run on the host, unsandboxed, and parse
-  requests from sandboxes.
+- ``sbx-x11``, ``sbx-portal`` and ``sbx-ssh-agent`` run on the host,
+  unsandboxed, and parse requests from sandboxes.
 - The network is filtered by address, not hostname.  A VPN which routes
   public addresses is reachable.
 - ``audio`` includes the microphone.

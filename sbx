@@ -236,6 +236,7 @@ class SBX:
     self.host_ports       = set()
     self.listen_ports     = set()
     self.proxies          = set()
+    self.ssh_agent        = False
     self.limits           = {}
     self.cgroup           = None # The run's, see setup_cgroup()
     self.stopped          = None # Why sbx stopped the run, see stop()
@@ -685,6 +686,11 @@ class SBX:
     else: raise SBError('"proxy" requires a URL or true')
 
 
+  def action_ssh_agent(self, params):
+    if not isinstance(params, bool): raise SBError('"ssh-agent" requires bool')
+    self.ssh_agent = params
+
+
   def action_limits(self, params):
     if not isinstance(params, dict): raise SBError('"limits" requires dict')
 
@@ -880,6 +886,29 @@ class SBX:
                       allow, f'{dir}/x11.log', [self.sync_r])
     self.cmd_args.extend(('--bind', sock, f'/tmp/.X11-unix/X{num}',
                           '--setenv', 'DISPLAY', f':{num}'))
+
+
+  def setup_ssh_agent(self):
+    '''The host's ssh-agent through sbx-ssh-agent, which asks before signing.'''
+    if not self.ssh_agent: return
+
+    agent = os.environ.get('SSH_AUTH_SOCK')
+    if not agent:
+      print('WARNING: No SSH_AUTH_SOCK, "ssh-agent" skipped', file = sys.stderr)
+      return
+    if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+      raise SBError('"ssh-agent" requires a display for its dialogs')
+
+    dir  = f'{self.runtime_dir}/sbx/{self.args.name}'
+    sock = f'{self.state}/ssh-agent' # Removed with the state on exit
+    dst  = f'{self.runtime_dir}/ssh-agent'
+    os.makedirs(self.state, mode = 0o700, exist_ok = True)
+
+    self.start_helper('sbx-ssh-agent', [self.args.name, agent, sock,
+                                        f'--exit-fd={self.sync_r}'],
+                      f'{dir}/ssh-agent.log', [self.sync_r])
+    self.cmd_args.extend(
+      ('--bind', sock, dst, '--setenv', 'SSH_AUTH_SOCK', dst))
 
 
   def watch_sandbox(self):
@@ -1558,6 +1587,7 @@ class SBX:
     self.setup_seccomp()
     self.sync_r, self.sync_w = os.pipe() # See watch_sandbox()
     self.setup_portal()
+    self.setup_ssh_agent()
     self.setup_x11() # Last, so errors above don't leave a cookie unrevoked
     self.watch_sandbox()
     self.setup_net() # Configured before bwrap starts

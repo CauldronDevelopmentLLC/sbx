@@ -4,7 +4,7 @@ LIB      := $(DESTDIR)$(PREFIX)/lib/sbx
 BASH     := $(DESTDIR)$(PREFIX)/share/bash-completion/completions
 FISH     := $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d
 TMPFILES := $(DESTDIR)$(PREFIX)/lib/tmpfiles.d
-PROGRAMS := sbx sbx-portal sbx-x11
+PROGRAMS := sbx sbx-portal sbx-x11 sbx-ssh-agent
 
 install: root
 	install -d $(BIN) $(LIB) $(BASH) $(FISH) $(TMPFILES)
@@ -31,5 +31,6 @@ check:
 	tests/sbx-limits
 	tests/sbx-containers
 	tests/sbx-update
+	tests/sbx-ssh
 
 .PHONY: install uninstall root check

@@ -72,17 +72,18 @@ See [Security](docs/security.md) for details and limitations.
 On Debian, or the equivalent packages on other distributions:
 
     sudo apt-get install -y python3 python3-yaml python3-seccomp python3-gi \
-      bubblewrap dbus-daemon xauth passt iproute2 xdg-desktop-portal-gtk \
-      libglib2.0-bin curl gpg gpgv unzip xz-utils
+      gir1.2-gtk-3.0 bubblewrap dbus-daemon xauth passt iproute2 \
+      xdg-desktop-portal-gtk libglib2.0-bin curl gpg gpgv unzip xz-utils
     sudo make install
 
 ``util-linux`` 2.39 or later is needed.  ``make install`` installs ``sbx``,
-``sbx-portal`` and ``sbx-x11`` in ``/usr/local/bin``, templates, including the
-default rules in ``global``, and images in ``/usr/local/lib/sbx`` and bash and
-fish completions, or under ``$PREFIX``, and a ``tmpfiles.d`` entry for
-``/run/sbx``, where users without ``XDG_RUNTIME_DIR``, e.g. system services,
-keep their state.  Install by copying, never by linking to a checkout which a
-sandbox can write.  ``make check`` runs the tests.
+``sbx-portal``, ``sbx-x11`` and ``sbx-ssh-agent`` in ``/usr/local/bin``,
+templates, including the default rules in ``global``, and images in
+``/usr/local/lib/sbx`` and bash and fish completions, or under ``$PREFIX``,
+and a ``tmpfiles.d`` entry for ``/run/sbx``, where users without
+``XDG_RUNTIME_DIR``, e.g. system services, keep their state.  Install by
+copying, never by linking to a checkout which a sandbox can write.  ``make
+check`` runs the tests.
 
 On X11, see also [X11](docs/security.md#x11) on removing the X server's
 access grant by user.

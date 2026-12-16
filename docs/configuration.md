@@ -354,6 +354,11 @@ to ``<url>`` or, with ``true``, copy those, ``all_proxy`` and ``no_proxy`` from
 sbx's environment.  Connections to the proxies are allowed, see
 [Network](security.md#network).
 
+### ``ssh-agent: <bool>``
+Give the sandbox the host's ssh-agent, at ``$XDG_RUNTIME_DIR/ssh-agent``,
+through ``sbx-ssh-agent``, see [SSH agent](security.md#ssh-agent).  Skipped
+with a warning without ``SSH_AUTH_SOCK``.  Needs a display for its dialogs.
+
 ### ``symlink: [<target>, <path>]``
 Create a symlink, e.g. ``symlink: [usr/bin, /bin]``.
 
