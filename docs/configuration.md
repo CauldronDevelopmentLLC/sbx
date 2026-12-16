@@ -133,7 +133,8 @@ An image is a directory of files, with its versions side by side and
 ``current`` pointing to the newest, looked up by name in
 ``~/.local/share/sbx/images``, then in ``$SBX_LIB/images``.  ``current`` is
 resolved when a sandbox starts, so paths stay the same and updating does not
-disturb running sandboxes.  Images are bound, e.g. a program's install, or
+disturb running sandboxes.  A sandbox locks the versions it binds, which
+updates keep until it exits.  Images are bound, e.g. a program's install, or
 copied, e.g. into a new home by ``private-home`` and ``tmp-home``.  ``skel``
 is ``/etc/skel``.
 

@@ -1,7 +1,7 @@
 # Sourced by templates' install scripts, run by update-hooks.  Downloads are
 # verified before they are unpacked and nothing downloaded is run.  Versions
 # are installed side by side in $SBX_IMAGES/$app, "current" points to the newest
-# and the previous one is kept for sandboxes still running it.
+# and the previous one and those sandboxes still run are kept.
 set -euo pipefail
 
 dir=$SBX_IMAGES/$app
@@ -56,6 +56,7 @@ root() {
 
 
 # Usage: activate <version> <dir>, makes it current, removes older versions
+# unless a sandbox still runs them, see lock_image() in sbx
 activate() {
   local prev old
   prev=$(readlink "$dir/current" 2>/dev/null || true)
@@ -66,7 +67,7 @@ activate() {
   for old in "$dir"/*; do
     case ${old##*/} in
       current|"$1"|"$prev") ;;
-      *) rm -rf "$old" ;;
+      *) flock -xn "$old" rm -rf "$old" || true ;;
     esac
   done
 

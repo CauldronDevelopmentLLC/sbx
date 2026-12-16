@@ -108,6 +108,16 @@ def fork_sbx(label, run):
   return child
 
 
+def remove_unused(path):
+  '''Remove an image version, unless a sandbox has it, see lock_image().'''
+  fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    shutil.rmtree(path)
+  except BlockingIOError: pass
+  finally: os.close(fd)
+
+
 def display_in_use(num):
   with socket.socket(socket.AF_UNIX) as s:
     try: s.connect(f'\0/tmp/.X11-unix/X{num}')
@@ -470,7 +480,8 @@ class SBX:
     if isinstance(params, str): params = {'path': params}
 
     if params.get('cwd', False): src = os.getcwd()
-    elif 'image' in params: src = self.install_image(params['image'])
+    elif 'image' in params:
+      src = self.lock_image(self.install_image(params['image']))
     else: src = params['path']
     dst = params.get('dst', src)
     src = self.expand(src)
@@ -505,6 +516,19 @@ class SBX:
       if self.run_update():
         raise SBError(f'"update-hook" failed to install image "{name}"')
       return self.find_image(name)
+
+
+  def lock_image(self, path):
+    '''The version "current" points to, locked for the life of the sandbox,
+    held by sbx and watch_sandbox()'s process, so updates keep it.'''
+    for _ in range(10):
+      version = os.path.realpath(path)
+      try: fd = os.open(version, os.O_RDONLY | os.O_DIRECTORY)
+      except FileNotFoundError: continue # Removed by an update
+      fcntl.flock(fd, fcntl.LOCK_SH)
+      if os.fstat(fd).st_nlink: return version # Not removed meanwhile
+      os.close(fd)
+    raise SBError(f'Cannot lock image "{path}"')
 
 
   def bound_images(self):
@@ -1827,11 +1851,11 @@ class SBX:
       os.symlink(version, f'{image}/.current')
       os.replace(f'{image}/.current', f'{image}/current')
 
-      # Keep the previous version for sandboxes still running it
+      # Keep the previous version and those sandboxes still run
       for old in os.listdir(image):
         if old not in ('current', version) and \
            os.path.realpath(f'{image}/{old}') != prev:
-          shutil.rmtree(f'{image}/{old}')
+          remove_unused(f'{image}/{old}')
 
     # Copy the config dir (config.yml + any hook scripts)
     if os.path.isfile(f'{target}.yml'): os.remove(f'{target}.yml')

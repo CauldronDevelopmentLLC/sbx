@@ -69,6 +69,21 @@ try:
   r = sbx('update', NAME)
   check('up to date', r.returncode == 0 and 'app: 2 is up to date' in r.stderr, (r.returncode, r.stderr))
 
+  versions = lambda: sorted(v for v in os.listdir(f'{IMAGES}/app') if not v.startswith('.') and v != 'current')
+  p = subprocess.Popen([SBX, 'run', NAME, '-C', 'bash', '--', '-c', 'echo ready; read; cat /opt/app/version'],
+                       stdin = subprocess.PIPE, stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
+  ready = p.stdout.readline() == 'ready\n'
+  for version in '34':
+    write(f'{tmp}/wheels/version', f'{version}\n')
+    sbx('update', NAME)
+  kept = versions()
+  out, err = p.communicate('\n', timeout = 30)
+  check('updates keep the version a sandbox runs', ready and kept == ['2', '3', '4'] and out == '2\n',
+        (ready, kept, out, err))
+  write(f'{tmp}/wheels/version', '5\n')
+  sbx('update', NAME)
+  check('removed once the sandbox exits', versions() == ['4', '5'], versions())
+
   write(f'{tmp}/wheels/version', '')
   r = sbx('update', NAME)
   check('hook failure is sbx update\'s exit code', r.returncode == 1 and 'No version found' in r.stderr,
