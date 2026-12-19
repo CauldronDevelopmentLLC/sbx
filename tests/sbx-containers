@@ -113,11 +113,26 @@ try:
   r = sbx('run', NAME, '-C', 'true')
   check('--command refused', r.returncode == 1 and '--command' in r.stderr, r.stderr)
 
-  hook = {'update-hook': 'echo update $SANDBOX', 'pre-hook': 'echo $SANDBOX_HOME $SANDBOX_BASE'}
-  write({'a': bash('true', **hook), 'b': bash('true'), 'c': bash('true', **hook)})
+  os.makedirs(f'{tmp}/config/sbx/images')
+  for image in ('ia', 'ib'):
+    with open(f'{tmp}/config/sbx/images/{image}.yml', 'w') as f:
+      json.dump({'update-hook': f'mkdir -p $SBX_IMAGES/{image}/1; ln -sfn 1 $SBX_IMAGES/{image}/current; '
+                 'echo update $SANDBOX'}, f)
+  with open(f'{tmp}/config/sbx/images/ic.yml', 'w') as f:
+    json.dump({'update-hook': 'sleep 0.5; echo x >> $SBX_IMAGES/ic/count; mkdir $SBX_IMAGES/ic/1; '
+               'ln -s 1 $SBX_IMAGES/ic/current'}, f)
+  write({c: bash('true', use = ['_ic']) for c in 'ab'}, rules = {'_ic': [{'bind': {'image': 'ic', 'dst': '/opt/ic'}}]})
+  r = sbx('run', NAME)
+  count = open(f'{tmp}/data/sbx/images/ic/count').read()
+  check('a missing image shared by containers is installed once', r.returncode == 0 and count == 'x\n',
+        (r.returncode, count, r.stderr))
+
+  hook = {'pre-hook': 'echo $SANDBOX_HOME $SANDBOX_BASE'}
+  write({'a': bash('true', use = ['_ia'], **hook), 'b': bash('true', use = ['_ia']), 'c': bash('true', use = ['_ib'], **hook)},
+        rules = {f'_{i}': [{'bind': {'image': i, 'dst': f'/opt/{i}'}}] for i in ('ia', 'ib')})
   r = sbx('update', NAME)
-  check('update runs each container\'s update-hook', r.returncode == 0 and
-        r.stdout == ''.join(f'update {NAME}/{c}\n' for c in 'ac'), (r.stdout, r.stderr))
+  check('update runs each image\'s update-hook once', r.returncode == 0 and
+        r.stdout == 'update image/ia\nupdate image/ib\n', (r.stdout, r.stderr))
   r = sbx('run', NAME)
   # Containers start in parallel, their pre-hooks' output in any order
   check('SANDBOX_HOME and SANDBOX_BASE of containers', sorted(r.stdout.splitlines()) == [f'{HOME}/{c} {HOME}' for c in 'ac'],

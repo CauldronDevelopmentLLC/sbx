@@ -1,7 +1,19 @@
+# Names of <name>.yml or <name>/config.yml in the user's and sbx's $1, e.g.
+# templates, $LIB from the caller
+_sbx_configs() {
+  local c names="" user="${XDG_CONFIG_HOME:-$HOME/.config}/sbx/$1"
+  for c in "$user"/{*.yml,*/config.yml} "$LIB/$1"/{*.yml,*/config.yml}; do
+    [ -e "$c" ] || continue
+    c=${c%/config.yml}; c=${c%.yml}; names+=" ${c##*/}"
+  done
+  echo "$names"
+}
+
+
 _sbx_completions() {
   local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
   local CMDS="create run update rename list ps enter list-rules delete show"
-  CMDS+=" edit template help"
+  CMDS+=" edit template image help"
   local LIB cmd word opts i n=0 dashes=0
 
   LIB="$(dirname "$(readlink -f "$(command -v sbx)")")"
@@ -23,14 +35,8 @@ _sbx_completions() {
   done
 
   case "$prev" in
-    -t|--template|-c|--config) # Template names, <name>.yml or <name>/, or paths
-      local t tpls="" user="${XDG_CONFIG_HOME:-$HOME/.config}/sbx/templates"
-      for t in "$user"/{*.yml,*/config.yml} \
-               "$LIB"/templates/{*.yml,*/config.yml}; do
-        [ -e "$t" ] || continue
-        t=${t%/config.yml}; t=${t%.yml}; tpls+=" ${t##*/}"
-      done
-      COMPREPLY=( $(compgen -W "$tpls" -- "$cur") )
+    -t|--template|-c|--config) # Template names, or paths
+      COMPREPLY=( $(compgen -W "$(_sbx_configs templates)" -- "$cur") )
       [[ $cur == */* ]] && COMPREPLY+=( $(compgen -f -- "$cur") )
       return
       ;;
@@ -69,6 +75,11 @@ _sbx_completions() {
                                     awk 'NR > 1 {print $2, $1}')" -- "$cur") )
       elif [ $n = 1 ]; then COMPREPLY=( $(compgen -c -- "$cur") )
       else compopt -o default; fi
+      ;;
+
+    image) # Its subcommand, then image names
+      if [ $n = 0 ]; then COMPREPLY=( $(compgen -W "update" -- "$cur") )
+      else COMPREPLY=( $(compgen -W "$(_sbx_configs images)" -- "$cur") ); fi
       ;;
 
     run|update|rename|delete|show|edit|template) # Sandbox, run's arguments

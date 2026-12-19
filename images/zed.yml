@@ -1,0 +1,28 @@
+# Installs or updates zed in $SBX_IMAGES/zed, see the "zed" template.
+update-hook: |
+  app=zed
+  . "$SBX_LIB/app.sh"
+
+  asset=zed-linux-$(arch x86_64 aarch64).tar.gz
+  info=$(curl -fsS --proto =https \
+    https://api.github.com/repos/zed-industries/zed/releases/latest |
+    python3 -c '
+  import json, sys
+  release = json.load(sys.stdin)
+  asset = next(a for a in release["assets"] if a["name"] == sys.argv[1])
+  print(release["tag_name"].removeprefix("v"), asset["browser_download_url"],
+        asset["digest"].removeprefix("sha256:"))' "$asset")
+  read -r version url sha <<< "$info"
+
+  check "$version"
+
+  # Zed publishes no checksum for the archive, GitHub's digest guards against
+  # corruption
+  fetch "$url"
+  log "Verifying"
+  echo "$sha  $tmp/$asset" | sha256sum -c --quiet
+
+  log "Unpacking"
+  mkdir "$tmp/unpacked"
+  tar -xzf "$tmp/$asset" -C "$tmp/unpacked"
+  activate "$version" "$(root "$tmp/unpacked")"

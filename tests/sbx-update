@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-'''Tests of update-hooks, which run in a sandbox that may write only the
-images its config binds.'''
+'''Tests of image definitions' update-hooks, which run in a sandbox that may
+write only their image.'''
 
 import os, sys, json, subprocess, tempfile
 
@@ -9,10 +9,11 @@ NAME = 'sbx-update-test'
 
 tmp = tempfile.mkdtemp(prefix = 'sbx-update-')
 os.environ['XDG_CONFIG_HOME'], os.environ['XDG_DATA_HOME'] = f'{tmp}/config', f'{tmp}/data'
-TEMPLATE = f'{tmp}/config/sbx/templates/upd'
+TEMPLATE = f'{tmp}/config/sbx/templates/upd.yml'
+DEF      = f'{tmp}/config/sbx/images/app'
 CONFIG   = f'{tmp}/config/sbx/containers/{NAME}/config.yml'
 IMAGES   = f'{tmp}/data/sbx/images'
-for path in (TEMPLATE, os.path.dirname(CONFIG), f'{tmp}/wheels'): os.makedirs(path)
+for path in (DEF, os.path.dirname(TEMPLATE), os.path.dirname(CONFIG), f'{tmp}/wheels'): os.makedirs(path)
 
 fails = 0
 def check(name, ok, detail = ''):
@@ -25,8 +26,8 @@ def write(path, data):
 
 def sbx(*args): return subprocess.run([SBX, *args], capture_output = True, text = True, timeout = 120)
 
-# Installs version $1 of the image "app", with a file from /wheels and one
-# from a script next to the config
+# Installs the version in /wheels of the image "app", with a file from /wheels
+# and one from a script next to its definition
 HOOK = '''
 app=app
 . "$SBX_LIB/app.sh"
@@ -39,13 +40,14 @@ cat "{tmp}/secret" > "$tmp/v/secret" 2>/dev/null || true
 activate "$(cat /wheels/version)" "$tmp/v"
 '''.replace('{tmp}', tmp)
 
-write(f'{TEMPLATE}/config.yml', json.dumps({
+write(TEMPLATE, json.dumps({
   'imports': ['global'], 'use': ['common', '_app'], 'command': ['cat', '/opt/app/version', '/opt/app/helper'],
+  'rules': {'_app': [{'bind': {'image': 'app', 'dst': '/opt/app'}}]}}))
+write(f'{DEF}/config.yml', json.dumps({
   'update-hook': HOOK, 'update-use': ['_wheels'],
-  'rules': {'_app': [{'bind': {'image': 'app', 'dst': '/opt/app'}}],
-            '_wheels': [{'bind': {'path': f'{tmp}/wheels', 'dst': '/wheels'}}]}}))
-write(f'{TEMPLATE}/helper', '#!/bin/sh\necho helper ran\n')
-os.chmod(f'{TEMPLATE}/helper', 0o755)
+  'rules': {'_wheels': [{'bind': {'path': f'{tmp}/wheels', 'dst': '/wheels'}}]}}))
+write(f'{DEF}/helper', '#!/bin/sh\necho helper ran\n')
+os.chmod(f'{DEF}/helper', 0o755)
 write(CONFIG, json.dumps({'imports': ['upd']}))
 write(f'{tmp}/secret', 'secret\n')
 os.makedirs(f'{IMAGES}/other')
@@ -66,28 +68,46 @@ try:
   r = sbx('run', NAME)
   check('sandbox runs the new version', r.stdout.startswith('2\n'), (r.stdout, r.stderr))
 
+  write(f'{tmp}/wheels/version', '3\n')
+  r = sbx('image', 'update', 'app')
+  check('sbx image update installs a new version', r.returncode == 0 and os.readlink(f'{IMAGES}/app/current') == '3',
+        (r.returncode, r.stderr))
+
   r = sbx('update', NAME)
-  check('up to date', r.returncode == 0 and 'app: 2 is up to date' in r.stderr, (r.returncode, r.stderr))
+  check('up to date', r.returncode == 0 and 'app: 3 is up to date' in r.stderr, (r.returncode, r.stderr))
 
   versions = lambda: sorted(v for v in os.listdir(f'{IMAGES}/app') if not v.startswith('.') and v != 'current')
   p = subprocess.Popen([SBX, 'run', NAME, '-C', 'bash', '--', '-c', 'echo ready; read; cat /opt/app/version'],
                        stdin = subprocess.PIPE, stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
   ready = p.stdout.readline() == 'ready\n'
-  for version in '34':
+  for version in '45':
     write(f'{tmp}/wheels/version', f'{version}\n')
     sbx('update', NAME)
   kept = versions()
   out, err = p.communicate('\n', timeout = 30)
-  check('updates keep the version a sandbox runs', ready and kept == ['2', '3', '4'] and out == '2\n',
+  check('updates keep the version a sandbox runs', ready and kept == ['3', '4', '5'] and out == '3\n',
         (ready, kept, out, err))
-  write(f'{tmp}/wheels/version', '5\n')
+  write(f'{tmp}/wheels/version', '6\n')
   sbx('update', NAME)
-  check('removed once the sandbox exits', versions() == ['4', '5'], versions())
+  check('removed once the sandbox exits', versions() == ['5', '6'], versions())
 
   write(f'{tmp}/wheels/version', '')
   r = sbx('update', NAME)
   check('hook failure is sbx update\'s exit code', r.returncode == 1 and 'No version found' in r.stderr,
         (r.returncode, r.stderr))
+
+  r = sbx('image', 'update', '../app')
+  check('invalid image name', r.returncode == 1 and 'Invalid image name' in r.stderr, r.stderr)
+  r = sbx('image', 'update', 'none')
+  check('image without definition', r.returncode == 1 and 'has no definition' in r.stderr, r.stderr)
+
+  write(CONFIG, json.dumps({'imports': ['upd'], 'update-hook': 'true'}))
+  r = sbx('run', NAME)
+  check('update-hook refused in a sandbox config', r.returncode == 1 and 'belongs in an image definition' in r.stderr,
+        r.stderr)
+  write(f'{DEF}/config.yml', json.dumps({'update-hook': 'true', 'use': ['common']}))
+  r = sbx('image', 'update', 'app')
+  check('definition with other keys refused', r.returncode == 1 and 'may only have' in r.stderr, r.stderr)
 
 finally:
   subprocess.run(['rm', '-rf', tmp])

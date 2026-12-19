@@ -98,12 +98,12 @@ rules:
 
   update:
     - >-
-      The sandbox update-hooks run in, which may write only the images their
-      config binds.  Add rules with "update-use".
+      The sandbox images' update-hooks run in, which may write only their
+      image.  Add rules with "update-use" in the image's definition.
     - use: [common, tmp-home]
     - env: [SBX_LIB, SBX_IMAGES]
     - bind: $SBX_LIB
-    - bind: $UPDATE_DIR # The hook's config and scripts
+    - bind: $UPDATE_DIR # The image's definition and scripts
 
   cli:
     - Enables typical Command Line Interface options.

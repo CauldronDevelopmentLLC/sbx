@@ -20,10 +20,10 @@ See *Install*, then:
 sbx create claude -t claude-code
 cd ~/src/project && sbx run claude
 
-# Brave, also e.g. -t brave-origin-nightly or -t floorp
+# Brave, also e.g. -t floorp
 sbx create brave -t brave
 sbx run brave
-sbx update brave            # Updates the install shared by brave sandboxes
+sbx image update brave-browser # Updates the install shared by brave sandboxes
 
 # Visual Studio Code, also e.g. -t zed, its projects live in the sandbox's home
 sbx create code -t vscode
@@ -113,8 +113,10 @@ a running sandbox, on the current terminal, with the same restrictions as
 the sandbox's processes.  It needs no privileges.  If several instances are
 running, give a PID from ``sbx ps``.
 
-``sbx update <name>`` runs the sandbox's ``update-hook``, in a sandbox, e.g.
-to update the program a template installed.
+``sbx update <name>`` updates the images the sandbox binds, e.g. the program a
+template installed, and ``sbx image update <image>...`` the images given.
+Their update-hooks run in a sandbox, see
+[Images](docs/configuration.md#images).
 
 ``sbx rename <old> <new>`` renames a sandbox's config and home.  Files shared
 with it through the file dialog are not carried over.

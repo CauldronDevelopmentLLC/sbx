@@ -11,14 +11,14 @@ function __fish_sbx_running
     end
 end
 
-# Helper function to list templates, <name>.yml or <name>/config.yml, the
-# user's and those installed with sbx
-function __fish_sbx_templates
+# Helper function to list templates or images, <name>.yml or
+# <name>/config.yml, the user's and those installed with sbx
+function __fish_sbx_configs -a kind
     set -q XDG_CONFIG_HOME || set XDG_CONFIG_HOME $HOME/.config
     set -l lib (path resolve (command -s sbx) | path dirname)
     test -d $lib/../lib/sbx && set lib $lib/../lib/sbx # Else a checkout
-    set -l files $XDG_CONFIG_HOME/sbx/templates/{*.yml,*/config.yml} \
-        $lib/templates/{*.yml,*/config.yml} # No error if none
+    set -l files $XDG_CONFIG_HOME/sbx/$kind/{*.yml,*/config.yml} \
+        $lib/$kind/{*.yml,*/config.yml} # No error if none
     string replace -r '(/config)?\.yml$' '' $files | path basename | sort -u
 end
 
@@ -62,13 +62,14 @@ complete -x -c sbx -n __fish_use_subcommand -a ps -d 'List running sandboxes'
 complete -x -c sbx -n __fish_use_subcommand -a rename -d 'Rename an existing sandbox'
 complete -x -c sbx -n __fish_use_subcommand -a run -d 'Run an existing sandbox'
 complete -x -c sbx -n __fish_use_subcommand -a show -d 'Print sandbox config and exit'
-complete -x -c sbx -n __fish_use_subcommand -a update -d 'Update a sandbox, e.g. its program'
+complete -x -c sbx -n __fish_use_subcommand -a update -d 'Update the images a sandbox binds, e.g. its program'
+complete -x -c sbx -n __fish_use_subcommand -a image -d 'Manage images'
 complete -x -c sbx -n __fish_use_subcommand -a enter -d 'Enter a running sandbox'
 complete -x -c sbx -n __fish_use_subcommand -a template -d 'Create a template from an existing sandbox'
 
 # 'create': options, a new name, then the command and its arguments
 complete -x -c sbx -n '__fish_seen_subcommand_from create' -s r -l rule -d 'Rule or rules to apply, in addition to the template\'s' -a '(__fish_sbx_rules)'
-complete -r -c sbx -n '__fish_seen_subcommand_from create' -s t -l template -d 'Template to import, or a path' -a '(__fish_sbx_templates)'
+complete -r -c sbx -n '__fish_seen_subcommand_from create' -s t -l template -d 'Template to import, or a path' -a '(__fish_sbx_configs templates)'
 complete -f -c sbx -n '__fish_seen_subcommand_from create; and test (__fish_sbx_nargs) = 0'
 complete -x -c sbx -n '__fish_seen_subcommand_from create; and test (__fish_sbx_nargs) = 1' -a '(__fish_complete_command)'
 
@@ -77,7 +78,7 @@ complete -f -c sbx -n '__fish_seen_subcommand_from delete' -s f -l force -d 'Del
 complete -f -c sbx -n '__fish_seen_subcommand_from template' -s f -l force -d 'Overwrite existing template'
 
 # Options for 'list-rules'
-complete -r -c sbx -n '__fish_seen_subcommand_from list-rules' -s c -l config -d 'Template or path to list the rules of' -a '(__fish_sbx_templates)'
+complete -r -c sbx -n '__fish_seen_subcommand_from list-rules' -s c -l config -d 'Template or path to list the rules of' -a '(__fish_sbx_configs templates)'
 
 # Options for 'run'
 complete -x -c sbx -n '__fish_seen_subcommand_from run' -s C -l command -d 'Override the sandbox command' -a '(__fish_complete_command)'
@@ -88,6 +89,10 @@ complete -r -c sbx -n '__fish_seen_subcommand_from run' -l usage -d 'Write the r
 for cmd in delete edit rename run show template update
     complete -x -c sbx -n "__fish_seen_subcommand_from $cmd; and test (__fish_sbx_nargs) = 0" -a "(__fish_sbx_sandboxes)" -d Sandbox
 end
+
+# 'image': its subcommand, then image names
+complete -x -c sbx -n '__fish_seen_subcommand_from image; and test (__fish_sbx_nargs) = 0' -a update -d 'Install or update images'
+complete -x -c sbx -n '__fish_seen_subcommand_from image; and test (__fish_sbx_nargs) -ge 1' -a '(__fish_sbx_configs images)' -d Image
 
 # 'enter': a running sandbox or PID, then the command and its arguments
 complete -x -c sbx -n '__fish_seen_subcommand_from enter; and test (__fish_sbx_nargs) = 0' -a '(__fish_sbx_running)'

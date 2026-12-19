@@ -37,6 +37,7 @@ SANDBOX_HOME      = f'{XDG_DATA_HOME}/sbx/containers/$SANDBOX'
 SANDBOX_CONFIG    = f'{SANDBOX_ROOT}/$SANDBOX/config.yml'
 SANDBOX_TEMPLATES = f'{XDG_CONFIG_HOME}/sbx/templates'
 SANDBOX_IMAGES    = f'{XDG_DATA_HOME}/sbx/images'
+IMAGE_CONFIGS     = f'{XDG_CONFIG_HOME}/sbx/images' # Image definitions
 LOCAL_CONFIG      = f'{XDG_CONFIG_HOME}/sbx/local.yml' # Used by all sandboxes
 APP_BASE       = 'org.sbx'
 SECCOMP_GROUPS = ('sockets', 'io-uring', 'keyring', 'userns')
@@ -59,6 +60,7 @@ CGROUP_FILES   = {'cpuset': 'cpuset.cpus', 'cpu': 'cpu.max', # <controller>.*
                   'memory': 'memory.max', 'memory-high': 'memory.high',
                   'swap': 'memory.swap.max', 'pids': 'pids.max'}
 CGROUP_ROOT    = '/sys/fs/cgroup'
+IMAGE_KEYS     = ('update-hook', 'update-use') # Only in image definitions
 NET_SETTINGS   = {'net': 'net', 'allow_net': 'allow-net', # Attribute -> action
                   'host_ports': 'host-port', 'listen_ports': 'listen-port',
                   'proxies': 'proxy'}
@@ -83,9 +85,10 @@ def fork_and_write(data):
   pr, pw = os.pipe2(0)
 
   if os.fork() == 0:
-    os.close(pr)
-    os.write(pw, data if isinstance(data, bytes) else data.encode())
-    sys.exit(0)
+    try: # Never unwinds into the caller's code, e.g. its finally blocks
+      os.close(pr)
+      os.write(pw, data if isinstance(data, bytes) else data.encode())
+    finally: os._exit(0)
 
   os.close(pw)
 
@@ -106,6 +109,13 @@ def fork_sbx(label, run):
       sys.stdout.flush()
       os._exit(code)
   return child
+
+
+def find_config(roots, name):
+  '''<name>.yml or <name>/config.yml in the first root which has it.'''
+  for root in roots:
+    for path in (f'{root}/{name}.yml', f'{root}/{name}/config.yml'):
+      if os.path.isfile(path): return path
 
 
 def remove_unused(path):
@@ -211,6 +221,7 @@ class SBX:
     self.config           = {}
     self.origins          = {} # Config which set each key
     self.containers       = {} # Name -> [(config, section)] in load order
+    self.image_def        = None # Name, when loading its definition
     self.net_pipes        = None # A container's, see share_net()
     self.late_args        = [] # bwrap arguments after the rules'
     self.uses             = [] # (config, rules) in load order
@@ -336,6 +347,9 @@ class SBX:
           if not name or '/' in name or name.startswith('.'):
             raise SBError(f'Invalid container name "{name}"')
           self.containers.setdefault(name, []).append((npath, section))
+      elif key in IMAGE_KEYS and not self.image_def:
+        raise SBError(f'"{key}" in "{npath}" belongs in an image definition, '
+                      f'in {IMAGE_CONFIGS}')
       else: self.config[key], self.origins[key] = value, npath
 
 
@@ -510,13 +524,23 @@ class SBX:
 
 
   def install_image(self, name):
-    '''An image's path, running the update-hook first if it is missing.'''
+    '''An image's path, installed with its update-hook if it is missing.'''
     name = self.expand(name)
     try: return self.find_image(name)
     except SBError:
-      if self.run_update():
-        raise SBError(f'"update-hook" failed to install image "{name}"')
-      return self.find_image(name)
+      if not self.image_config(name): raise
+
+    if self.update_image(name, missing = True):
+      raise SBError(f'"update-hook" failed to install image "{name}"')
+    return self.find_image(name)
+
+
+  def image_config(self, name):
+    '''An image's definition, None if it has none.'''
+    if not name or '/' in name or name.startswith('.'):
+      raise SBError(f'Invalid image name "{name}"')
+    return find_config((self.expand_path(IMAGE_CONFIGS), f'{SBX_LIB}/images'),
+                       name)
 
 
   def lock_image(self, path):
@@ -557,35 +581,56 @@ class SBX:
     return images
 
 
-  def run_update(self):
-    '''Run the update-hook in a sandbox with the "update" rule and
-    "update-use", which may write only the images the rules bind.  Returns
+  def update_image(self, name, missing = False):
+    '''Run the image's update-hook in a sandbox with the "update" rule and the
+    definition's "update-use", which may write only the image.  One at a time,
+    with "missing" only if it is, e.g. if containers start together.  Returns
     the exit code.'''
-    hook = self.config.get('update-hook')
-    if not hook: return 0
+    config = self.image_config(name)
+    if not config: raise SBError(f'Image "{name}" has no definition')
 
-    args = dict(vars(self.args), command = None, args = [], usage = None,
-                cgroup_parent = None)
+    args = dict(vars(self.args), name = f'image/{name}', command = None,
+                args = [], usage = None, cgroup_parent = None)
     sbx  = SBX(argparse.Namespace(**args))
-    sbx.rules, sbx.local_uses = self.rules, self.local_uses
-    sbx.uses = [(None, 'update'), (self.origins.get('update-use'),
-                                   self.config.get('update-use', []))]
+    sbx.image_def = name
+    sbx.load_local()
+    sbx.load_config(sbx.find_template('global')) # The "update" rule
+    sbx.load_config(config)
+
+    hook = sbx.config.get('update-hook')
+    if not hook or sbx.uses or set(sbx.config) - set(IMAGE_KEYS):
+      raise SBError(f'"{config}" needs "update-hook" and may only have '
+                    '"imports", "rules" and "update-use"')
+    sbx.uses = [(None, 'update'), (sbx.origins.get('update-use'),
+                                   sbx.config.get('update-use', []))]
     sbx.config = {'command': ['bash', '/run/update-hook']}
-    dir = os.environ['UPDATE_DIR'] = \
-      os.path.dirname(self.origins['update-hook'])
 
-    # Scripts next to the config can be called by name, as with other hooks
-    fd = fork_and_write(f'PATH={shlex.quote(dir)}:$PATH\n{hook}')
-    sbx.late_args = ['--file', f'{fd}', '/run/update-hook']
-    for name in sorted(self.bound_images()):
-      path = self.expand_path(f'{SANDBOX_IMAGES}/{name}')
-      os.makedirs(path, exist_ok = True)
-      sbx.late_args += ['--bind', path, path]
+    # Scripts next to the definition can be called by name, as with hooks
+    dir  = os.path.dirname(config)
+    path = self.expand_path(f'{SANDBOX_IMAGES}/{name}')
+    os.makedirs(path, exist_ok = True)
+    lock = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
 
-    self.log('Running update-hook')
-    child = fork_sbx('update-hook', sbx.run_sandbox)
-    os.close(fd)
-    return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    try:
+      if missing and os.path.exists(f'{path}/current'): return 0
+
+      fd = fork_and_write(f'PATH={shlex.quote(dir)}:$PATH\n{hook}')
+      sbx.late_args = ['--file', f'{fd}', '/run/update-hook',
+                       '--bind', path, path]
+
+      def run():
+        os.environ.update(SANDBOX = sbx.args.name, UPDATE_DIR = dir)
+        sbx.run_sandbox()
+
+      self.log(f'Running the update-hook of image "{name}"')
+      child = fork_sbx('update-hook', run)
+      os.close(fd)
+      return os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+
+    finally:
+      fcntl.flock(lock, fcntl.LOCK_UN) # Its children may hold it too
+      os.close(lock)
 
 
   def copy_image(self, name, dst):
@@ -1795,21 +1840,28 @@ class SBX:
 
 
   def update(self):
-    '''The sandbox's update-hook, or each container's.'''
+    '''The images the sandbox's containers bind which have a definition.'''
     self.require_config()
     self.load_local()
     self.load_config(SANDBOX_CONFIG)
-    updated = False
 
-    for sbx in map(self.container, self.containers) if self.containers else \
-        [self]:
-      if not sbx.config.get('update-hook'): continue
-      updated = True
-      rc = sbx.run_update()
-      if rc != 0: sys.exit(rc)
+    sbxs  = map(self.container, self.containers) if self.containers else [self]
+    names = sorted({name for sbx in sbxs for name in sbx.bound_images()
+                    if self.image_config(name)})
+    if not names:
+      raise SBError(f'Sandbox "{self.args.name}" binds no image with a '
+                    'definition')
+    self.update_images(names)
 
-    if not updated:
-      raise SBError(f'Sandbox "{self.args.name}" has no "update-hook"')
+
+  def image(self): getattr(self, f'image_{self.args.image_cmd}')()
+  def image_update(self): self.update_images(self.args.names)
+
+
+  def update_images(self, names):
+    for name in names:
+      rc = self.update_image(name)
+      if rc: sys.exit(rc)
 
 
   def rename(self):
@@ -1836,9 +1888,8 @@ class SBX:
     '''A template's config, <name>.yml or <name>/config.yml, user templates
     first, so they can replace those installed with sbx.'''
     roots = (self.expand_path(SANDBOX_TEMPLATES), f'{SBX_LIB}/templates')
-    for root in roots:
-      for path in (f'{root}/{name}.yml', f'{root}/{name}/config.yml'):
-        if os.path.isfile(path): return path
+    path  = find_config(roots, name)
+    if path: return path
 
     names = sorted({n.removesuffix('.yml') for root in roots
                     if os.path.isdir(root) for n in os.listdir(root)
@@ -2065,8 +2116,16 @@ tpl_parser.add_argument(
   help = 'overwrite the template if it already exists')
 
 upd_parser = subs.add_parser(
-  'update', help = 'update a sandbox with its update-hook, e.g. its program')
+  'update', help = 'update the images a sandbox binds, e.g. its program')
 upd_parser.add_argument('name', help = 'name of the sandbox')
+
+img_parser = subs.add_parser('image', help = 'manage images')
+img_subs   = img_parser.add_subparsers(dest = 'image_cmd', required = True,
+                                       metavar = '<subcommand>')
+img_upd    = img_subs.add_parser(
+  'update', help = 'install or update images with their update-hook')
+img_upd.add_argument('names', nargs = '+', metavar = 'name',
+                     help = 'name of the image')
 
 ren_parser = subs.add_parser('rename', help = 'rename an existing sandbox')
 ren_parser.add_argument('name', help = 'current name of the sandbox')

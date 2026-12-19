@@ -15,9 +15,8 @@ contain:
   until a TCP port on ``localhost`` accepts connections before starting, e.g.
   for a container to wait for another's server.  Fails after ``timeout``, 60
   seconds by default.
-- ``create-hook``, ``pre-hook``, ``post-hook``, ``update-hook``,
-  ``delete-hook`` - See *Hooks*.
-- ``update-use`` - Rules to add to the ``update-hook``'s sandbox.
+- ``create-hook``, ``pre-hook``, ``post-hook``, ``delete-hook`` - See
+  *Hooks*.
 
 Example, the complete config for the game
 [Mindustry](https://mindustrygame.github.io/) with the jar in the sandbox's
@@ -62,23 +61,17 @@ is.  ``-r`` and a command are added to the new config.  ``sbx template <name>
 <template>`` saves a sandbox's config directory as a template and its home as
 an image of the same name, which new sandboxes made from it are filled from.
 
-Those installed with sbx install their program as an image, with their
-``update-hook``, and bind it read-only into each sandbox made from them.
-Binding a missing image runs the ``update-hook``, so the program is installed
-on the first run:
+Those installed with sbx bind their program's image read-only into each
+sandbox made from them, which installs it on the first run, see *Images*:
 
 ```yaml
 use: [browser, private-home, _local]
 command: [/opt/brave/brave]
 imports: [global]
-update-hook: install brave-browser
 rules:
   _local:
     - bind: {image: brave-browser, dst: /opt/brave}
 ```
-
-Install scripts use the helpers in ``$SBX_LIB/app.sh``.  They must verify
-downloads before unpacking them and never run anything downloaded.
 
 Firefox based browsers, e.g. Floorp, keep a default profile per install path.
 After copying a home from another install, choose its profile once with e.g.
@@ -123,9 +116,8 @@ the same name.  The containers start in order.  When one exits the others keep
 running, and the run ends when all have exited, with the first non-zero exit
 code in their order.  SIGTERM or SIGINT stops them all.  The sandbox's
 ``pre-hook`` and ``post-hook`` run once, around all containers, and each
-container's around its command.
-``sbx update`` runs each container's ``update-hook``.  ``--command``,
-``--usage`` and arguments are not supported.
+container's around its command.  ``sbx update`` updates the images of all
+containers.  ``--command``, ``--usage`` and arguments are not supported.
 
 ## Images
 
@@ -137,6 +129,40 @@ disturb running sandboxes.  A sandbox locks the versions it binds, which
 updates keep until it exits.  Images are bound, e.g. a program's install, or
 copied, e.g. into a new home by ``private-home`` and ``tmp-home``.  ``skel``
 is ``/etc/skel``.
+
+An image's definition, ``<name>.yml`` or ``<name>/config.yml`` in
+``~/.config/sbx/images``, then in ``$SBX_LIB/images``, installs and updates
+it with its ``update-hook``.  The name is the image's, so each image has one
+definition, shared by every template binding it.  A definition may contain
+only:
+
+- ``update-hook`` - A shell script, run with ``bash``.
+- ``update-use``  - Rules to add to the hook's sandbox.
+- ``imports``, ``rules`` - As in a sandbox's config, e.g. for ``update-use``.
+
+Binding a missing image runs its ``update-hook``, one at a time, so the
+program is installed on the first run.  ``sbx update <sandbox>`` updates the
+images the sandbox binds and ``sbx image update <image>...`` the images
+given.
+
+The hook runs in a sandbox, as it handles downloads, with the ``update``
+rule and those in ``update-use``.  It may write only its image,
+``$SBX_IMAGES/<image>``, and reads ``$SBX_LIB`` and the directory of its
+definition, ``$UPDATE_DIR``, whose scripts it can call by name.  It gets
+``SBX_LIB``, ``SBX_IMAGES`` and ``SANDBOX``, ``image/<image>``.  A non-zero
+exit code aborts the operation.
+
+```yaml
+# ~/.config/sbx/images/myapp/config.yml, next to its "install" script
+update-hook: install
+update-use: [_wheels] # pip install --target in the update-hook
+rules:
+  _wheels:
+    - bind: {path: ~/src/myapp/dist, dst: /wheels}
+```
+
+Install scripts use the helpers in ``$SBX_LIB/app.sh``.  They must verify
+downloads before unpacking them and never run anything downloaded.
 
 ## Variables
 
@@ -156,27 +182,13 @@ Shell scripts, run with ``bash``:
 - ``create-hook`` - After ``sbx create``.
 - ``pre-hook``    - Before the command starts.
 - ``post-hook``   - After the command exits, with ``$SANDBOX_EXIT_CODE``.
-- ``update-hook`` - On ``sbx update`` and to install a missing image, see
-  ``bind``.
 - ``delete-hook`` - Before ``sbx delete`` removes any files.
 
-The directory of the config defining the hook is prepended to ``PATH``, so
-scripts shipped with it can be called by name.  A non-zero exit code aborts
-the operation.
-
-The ``update-hook`` runs in a sandbox, as it handles downloads, with the
-``update`` rule and those in ``update-use``.  It may write only the images
-the config's rules bind, ``$SBX_IMAGES/<image>``, and reads ``$SBX_LIB``, and
-the directory of its config, ``$UPDATE_DIR``.  It gets ``SBX_LIB``,
-``SBX_IMAGES`` and ``SANDBOX``.  The other hooks run on the host, with the
-variables above, e.g. to set up a ``git worktree``.
-
-```yaml
-update-use: [_wheels] # pip install --target in the update-hook
-rules:
-  _wheels:
-    - bind: {path: ~/src/myapp/dist, dst: /wheels}
-```
+They run on the host, with the variables above, e.g. to set up a ``git
+worktree``.  The directory of the config defining the hook is prepended to
+``PATH``, so scripts shipped with it can be called by name.  A non-zero exit
+code aborts the operation.  Images have their own ``update-hook``, see
+*Images*.
 
 ```yaml
 pre-hook: setup.sh
@@ -252,8 +264,8 @@ Pass arguments to ``bwrap``, e.g. ``args: [--unshare-pid]``.
 Bind a host path, read-only by default.  Keys:
 
 - ``path``       - Source path.
-- ``image``      - Bind an image instead, see [Images](#images), running the
-  ``update-hook`` first if it is missing.
+- ``image``      - Bind an image instead, see [Images](#images), installing
+  it first if it is missing.
 - ``dst``        - Destination path, defaults to ``path``.
 - ``read-write`` - Writable bind.
 - ``dev``        - Allow device access.

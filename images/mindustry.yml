@@ -1,0 +1,24 @@
+# Installs or updates mindustry in $SBX_IMAGES/mindustry, see the "mindustry"
+# template.
+update-hook: |
+  app=mindustry
+  . "$SBX_LIB/app.sh"
+
+  # The latest release, without pre-releases, and the jar's digest from GitHub
+  info=$(curl -fsS --proto =https \
+    https://api.github.com/repos/Anuken/Mindustry/releases/latest |
+    python3 -c '
+  import json, sys
+  release = json.load(sys.stdin)
+  jar = next(a for a in release["assets"] if a["name"] == "Mindustry.jar")
+  print(release["tag_name"].removeprefix("v"), jar["browser_download_url"],
+        jar["digest"].removeprefix("sha256:"))')
+  read -r version url sha <<< "$info"
+
+  check "$version"
+
+  mkdir "$tmp/unpacked"
+  fetch "$url" "$tmp/unpacked/Mindustry.jar"
+  log "Verifying"
+  echo "$sha  $tmp/unpacked/Mindustry.jar" | sha256sum -c --quiet
+  activate "$version" "$tmp/unpacked"

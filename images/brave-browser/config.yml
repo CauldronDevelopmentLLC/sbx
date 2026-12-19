@@ -1,0 +1,3 @@
+# Installs or updates Brave in $SBX_IMAGES/brave-browser, see the "brave"
+# template.
+update-hook: install brave-browser

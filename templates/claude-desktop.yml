@@ -5,54 +5,6 @@
 use: [private-home, gui, gpu, userns, _local]
 command: [/opt/claude-desktop/claude-desktop]
 imports: [global]
-update-hook: |
-  app=claude-desktop
-  . "$SBX_LIB/app.sh"
-
-  # Anthropic's apt repository, InRelease is signed by the key with this
-  # fingerprint, see code.claude.com/docs/en/desktop-linux
-  base=https://downloads.claude.ai/claude-desktop
-  repo=$base/apt/stable
-  fpr=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
-  packages=main/binary-$(arch amd64 arm64)/Packages
-
-  fetch "$base/key.asc"
-  fetch "$repo/dists/stable/InRelease"
-  gpg --homedir "$tmp" -q --dearmor < "$tmp/key.asc" > "$tmp/key.gpg"
-  status=$(gpgv --homedir "$tmp" -q --status-fd 1 --keyring "$tmp/key.gpg" \
-    -o "$tmp/Release" "$tmp/InRelease")
-  [[ $status == *"VALIDSIG $fpr "* ]] || { log "Bad signature"; exit 1; }
-
-  fetch "$repo/dists/stable/$packages" "$tmp/Packages"
-  info=$(python3 -c '
-  import datetime, email.utils, hashlib, re, sys
-  release = open(sys.argv[1]).read()
-  until = re.search(r"^Valid-Until: (.*)$", release, re.M)[1]
-  if email.utils.parsedate_to_datetime(until) < \
-     datetime.datetime.now(datetime.UTC):
-    sys.exit("Repository metadata expired")
-  sha = re.search(r"^ ([0-9a-f]{64}) +\d+ " + re.escape(sys.argv[3]) + "$",
-                  release, re.M)[1]
-  packages = open(sys.argv[2], "rb").read()
-  if hashlib.sha256(packages).hexdigest() != sha: sys.exit("Bad Packages")
-  stanzas = [dict(re.findall(r"^(\S+): (.*)$", s, re.M))
-             for s in packages.decode().split("\n\n")]
-  p = max((s for s in stanzas if s.get("Package") == "claude-desktop"),
-          key = lambda s: [int(n) for n in re.findall(r"\d+", s["Version"])])
-  print(p["Version"], p["Filename"], p["SHA256"])' \
-    "$tmp/Release" "$tmp/Packages" "$packages")
-  read -r version file sha <<< "$info"
-
-  check "$version"
-
-  deb=$tmp/${file##*/}
-  fetch "$repo/$file" "$deb"
-  log "Verifying"
-  echo "$sha  $deb" | sha256sum -c --quiet
-
-  log "Unpacking"
-  dpkg-deb -x "$deb" "$tmp/unpacked"
-  activate "$version" "$tmp/unpacked/usr/lib/claude-desktop"
 rules:
   _local:
     - >-

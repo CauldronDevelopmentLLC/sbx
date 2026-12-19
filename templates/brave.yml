@@ -3,7 +3,6 @@
 use: [browser, private-home, _local]
 command: [/opt/brave/brave]
 imports: [global]
-update-hook: install brave-browser
 rules:
   _local:
     - The shared Brave install, read-only.
