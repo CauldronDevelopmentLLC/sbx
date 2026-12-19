@@ -32,5 +32,6 @@ check:
 	tests/sbx-containers
 	tests/sbx-update
 	tests/sbx-ssh
+	tests/sbx-paths
 
 .PHONY: install uninstall root check

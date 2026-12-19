@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+'''Tests of "~" in paths: the host's home in host paths, the sandbox's HOME in
+the sandbox's.'''
+
+import os, sys, json, shutil, subprocess, tempfile
+
+SBX  = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sbx')
+NAME = 'sbx-paths-test'
+
+tmp = tempfile.mkdtemp(prefix = 'sbx-paths-')
+os.environ['XDG_CONFIG_HOME'], os.environ['XDG_DATA_HOME'] = f'{tmp}/config', f'{tmp}/data'
+CONFIG = f'{tmp}/config/sbx/containers/{NAME}/config.yml'
+os.makedirs(os.path.dirname(CONFIG))
+os.makedirs(f'{tmp}/src')
+with open(f'{tmp}/src/x', 'w') as f: f.write('bound\n')
+
+fails = 0
+def check(name, ok, detail = ''):
+  global fails
+  fails += not ok
+  print(f'{"PASS" if ok else "FAIL"} {name}' + ('' if ok else f' {detail}'))
+
+try:
+  with open(CONFIG, 'w') as f: # YAML
+    json.dump({'imports': ['global'], 'use': ['common', '_paths'],
+               'command': ['bash', '-c', 'pwd; cat ~/dst/x ~/f; test -d ~/d && echo dir; readlink ~/l; '
+                           'mountpoint -q ~/t && echo tmpfs'],
+               'rules': {'_paths': [
+                 {'env': {'HOME': '/home/inside'}},
+                 {'bind': {'path': '~/src', 'dst': '~/dst'}},
+                 {'file': {'path': '~/f', 'data': 'file\n'}},
+                 {'dir': '~/d'},
+                 {'symlink': ['~/dst', '~/l']},
+                 {'tmpfs': '~/t'},
+                 {'chdir': '~'}]}}, f)
+
+  r = subprocess.run([SBX, 'run', NAME], capture_output = True, text = True, timeout = 60,
+                     env = {**os.environ, 'HOME': tmp})
+  check('host paths use the host\'s home, sandbox paths its HOME',
+        r.stdout == '/home/inside\nbound\nfile\ndir\n/home/inside/dst\ntmpfs\n', (r.stdout, r.stderr))
+
+finally: shutil.rmtree(tmp, ignore_errors = True)
+
+sys.exit(1 if fails else 0)

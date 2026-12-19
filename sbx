@@ -284,6 +284,17 @@ class SBX:
 
 
   def expand_path(self, path): return os.path.expanduser(self.expand(path))
+
+
+  def expand_dst(self, path):
+    '''A path in the sandbox, where "~" is its HOME as set so far.'''
+    path = self.expand(path)
+    if path != '~' and not path.startswith('~/'): return path
+
+    home, args = os.environ['HOME'], self.cmd_args
+    for i in range(len(args) - 2):
+      if args[i] == '--setenv' and args[i + 1] == 'HOME': home = args[i + 2]
+    return home + path[1:]
   def expand(self, s): return os.path.expandvars(str(s))
 
 
@@ -479,7 +490,7 @@ class SBX:
   def action_tmp_overlay(self, params):
     if isinstance(params, str): params = {'path': params}
 
-    path = self.expand(params['path'])
+    path = self.expand_dst(params['path'])
 
     # A copy, the sandbox cannot change files it does not own, e.g. /etc/skel's
     if 'image' in params:
@@ -498,9 +509,8 @@ class SBX:
     elif 'image' in params:
       src = self.lock_image(self.install_image(params['image']))
     else: src = params['path']
-    dst = params.get('dst', src)
-    src = self.expand(src)
-    dst = self.expand(dst)
+    src = self.expand_path(src)
+    dst = self.expand_dst(params['dst']) if 'dst' in params else src
 
     create = params.get('create', False)
     if create and not os.path.exists(src):
@@ -751,27 +761,27 @@ class SBX:
 
     fd = fork_and_write(params.get('data', ''))
     self.add_perms(params)
-    self.cmd_args.extend(('--file', f'{fd}', self.expand(params['path'])))
+    self.cmd_args.extend(('--file', f'{fd}', self.expand_dst(params['path'])))
 
 
   def action_dir(self, params):
     if isinstance(params, str): params = {'path': params}
 
     self.add_perms(params)
-    self.cmd_args.extend(('--dir', self.expand_path(params['path'])))
+    self.cmd_args.extend(('--dir', self.expand_dst(params['path'])))
 
 
   def action_symlink(self, params):
     if isinstance(params, str): params = [params, params]
     self.add_perms(params)
     self.cmd_args.extend((
-      '--symlink', self.expand(params[0]), self.expand(params[1])))
+      '--symlink', self.expand_dst(params[0]), self.expand_dst(params[1])))
 
 
   def action_chdir(self, params):
     if not isinstance(params, str):
       raise SBError('"chdir" requires string parameter')
-    self.cmd_args.extend(('--chdir', self.expand(params)))
+    self.cmd_args.extend(('--chdir', self.expand_dst(params)))
 
 
   def action_allow_syscalls(self, params):
@@ -810,7 +820,7 @@ class SBX:
       self.add_perms(params)
     else: raise SBError(f'"{name}" requires string or dict parameter')
 
-    self.cmd_args.extend((f'--{name}', self.expand_path(path)))
+    self.cmd_args.extend((f'--{name}', self.expand_dst(path)))
 
 
   def action_dev(self,  params):  self.fs_arg(params, 'dev')

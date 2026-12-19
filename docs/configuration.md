@@ -167,10 +167,11 @@ downloads before unpacking them and never run anything downloaded.
 ## Variables
 
 Strings may reference environment variables, ``$NAME`` or ``${NAME}``, and
-``~``.  sbx sets ``SANDBOX``, ``SANDBOX_HOME``, ``SANDBOX_BASE``, the
-sandbox's home, which holds its containers' homes, else ``SANDBOX_HOME``,
-``SANDBOX_CONFIG``, ``SANDBOX_ROOT``, ``APP_NAME`` (``org.sbx.<sandbox>``),
-``HOME_IMAGE``, from
+``~``, the host's home in host paths, e.g. ``bind``'s ``path``, and the
+sandbox's ``HOME`` in the sandbox's, e.g. ``dst``.  sbx sets ``SANDBOX``,
+``SANDBOX_HOME``, ``SANDBOX_BASE``, the sandbox's home, which holds its
+containers' homes, else ``SANDBOX_HOME``, ``SANDBOX_CONFIG``,
+``SANDBOX_ROOT``, ``APP_NAME`` (``org.sbx.<sandbox>``), ``HOME_IMAGE``, from
 ``home``, ``SBX_LIB``, where sbx's templates and images are installed, e.g.
 ``/usr/local/lib/sbx``, and ``SBX_IMAGES``, ``~/.local/share/sbx/images``.
 They are not passed to the sandbox unless set with ``env``.
