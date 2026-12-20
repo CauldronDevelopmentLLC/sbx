@@ -11,10 +11,13 @@ contain:
 - ``rules``   - Named lists of actions, see *Actions*.  If the first item is a
   string, it is the rule's help shown by ``sbx list-rules``.
 - ``containers`` - Sandboxes run together, see *Containers*.
+- ``link`` - ``{<container>: <ports> | [<ports>...]}``, in a container, the
+  ports of other containers' ``localhost`` reachable on its own, see
+  *Containers*.
 - ``wait-port`` - ``<port>`` or ``{port: <port>, timeout: <seconds>}``, wait
   until a TCP port on ``localhost`` accepts connections before starting, e.g.
-  for a container to wait for another's server.  Fails after ``timeout``, 60
-  seconds by default.
+  for a container to wait for another's server.  A linked port is checked in
+  the linked container.  Fails after ``timeout``, 60 seconds by default.
 - ``create-hook``, ``pre-hook``, ``post-hook``, ``delete-hook`` - See
   *Hooks*.
 
@@ -95,6 +98,7 @@ containers:
   browser:
     imports: [brave]
     command: [/opt/brave/brave, http://localhost:8080]
+    link: {server: 8080} # The server's localhost:8080 on the browser's
     wait-port: 8080 # Until the server is ready
 ```
 
@@ -104,12 +108,13 @@ sbx run shop1               # Starts both
 sbx enter shop1/server
 ```
 
-The containers share one network namespace, so they reach each other on
-``localhost``, and each has its own mounts, processes, D-Bus, X11, portals and
-syscall filter.  A network can't differ between them, so sbx refuses to run if
-their ``net``, ``allow-net``, ``host-port``, ``listen-port`` or ``proxy``
-differ.  Give such rules to all, in the sandbox's ``use``.  See also
-[Network](security.md#network).
+Each container has its own network, mounts, processes, D-Bus, X11, portals and
+syscall filter.  Containers reach each other only through ``link``: sbx relays
+connections to a linked port on the container's ``localhost``, IPv4 or IPv6,
+to the same port on the linked container's.  Links are one way, the server
+cannot reach the browser above, and other ports stay unreachable.  Both
+containers need their own network, ``net: none`` will do, not ``net: host``.
+See also [Network](security.md#network).
 
 A sandbox's config may add to a container of its template, with a section of
 the same name.  The containers start in order.  When one exits the others keep

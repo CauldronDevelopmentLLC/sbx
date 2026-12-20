@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-'''Tests of sbx's "containers": several sandboxes run together, sharing one
-network.'''
+'''Tests of sbx's "containers": several sandboxes run together, each with its
+own network, joined by "link".'''
 
 import os, sys, json, time, signal, subprocess, tempfile
 
@@ -45,16 +45,32 @@ CLIENT = 'for i in $(seq 100); do curl -sf localhost:8000/ && break; sleep 0.1; 
 
 try:
   for net in ('isolated', 'none'):
-    write({'server': bash(SERVER), 'client': bash(CLIENT)}, use = ('common', 'private-home', f'_{net}'),
-          rules = {f'_{net}': [{'net': net}]})
+    write({'server': bash(SERVER), 'client': bash(CLIENT, link = {'server': 8000})},
+          use = ('common', 'private-home', f'_{net}'), rules = {f'_{net}': [{'net': net}]})
     p = start()
     ok = wait_for(lambda: os.path.exists(f'{HOME}/server/index.html'))
     try: out = p.stdout.readline()
     finally: p.send_signal(signal.SIGTERM)
     p.communicate(timeout = 30)
-    check(f'net {net}: client reaches server on localhost', ok and out == 'hi\n', (out, p.returncode))
+    check(f'net {net}: client reaches linked server on localhost', ok and out == 'hi\n', (out, p.returncode))
 
-  write({'server': bash('sleep 1; ' + SERVER), 'client': bash('curl -s localhost:8000/', **{'wait-port': 8000})})
+  write({'server': bash(SERVER), 'client': bash('curl -s localhost:8000/; curl -s 127.0.0.1:8001/; echo "curl $?"',
+                                                link = {'server': '8000-8001'}, **{'wait-port': 8000})})
+  p = start()
+  try: out = p.stdout.readline() + p.stdout.readline()
+  finally: p.send_signal(signal.SIGTERM)
+  p.communicate(timeout = 30)
+  check('a linked port without a server is closed', out in ('hi\ncurl 52\n', 'hi\ncurl 56\n'), out) # Empty or reset
+
+  write({'server': bash(SERVER), 'client': bash('sleep 1; curl -s -m 2 localhost:8000/; echo "curl $?"')})
+  p = start()
+  try: out = p.stdout.readline()
+  finally: p.send_signal(signal.SIGTERM)
+  p.communicate(timeout = 30)
+  check('an unlinked server is unreachable', out == 'curl 7\n', out)
+
+  write({'server': bash('sleep 1; ' + SERVER), 'client': bash('curl -s localhost:8000/', link = {'server': 8000},
+                                                              **{'wait-port': 8000})})
   p = start()
   try: out = p.stdout.readline()
   finally: p.send_signal(signal.SIGTERM)
@@ -94,16 +110,30 @@ try:
   r = sbx('enter', f'{NAME}/b', '--', 'sh', '-c', 'echo $SANDBOX; readlink /proc/self/ns/net')
   a = sbx('enter', f'{NAME}/a', '--', 'readlink', '/proc/self/ns/net')
   check('sbx enter a container', r.stdout.split()[:1] == [f'{NAME}/b'], (r.stdout, r.stderr))
-  check('one network namespace', r.stdout.split()[1:] == a.stdout.split() != [], (r.stdout, a.stdout))
+  check('own network namespaces', len(r.stdout.split()) == 2 and a.stdout.split() not in ([], r.stdout.split()[1:]),
+        (r.stdout, a.stdout))
   p.send_signal(signal.SIGTERM)
   p.communicate(timeout = 30)
   check('SIGTERM to sbx stops all', p.returncode == 128 + signal.SIGTERM and wait_for(lambda: not running()),
         (p.returncode, running()))
 
-  write({'a': bash('touch ~/started'), 'b': bash('true', use = ['cups'])})
+  write({'a': bash('true', use = ['cups']), 'b': bash('true')})
   r = sbx('run', NAME)
-  check('different network settings refused', r.returncode == 1 and '"host-port": none and 631' in r.stderr and
+  check('different network settings', r.returncode == 0, (r.returncode, r.stderr))
+
+  write({'a': bash('touch ~/started', link = {'c': 80}), 'b': bash('true')})
+  r = sbx('run', NAME)
+  check('link to an unknown container refused', r.returncode == 1 and 'links to unknown "c"' in r.stderr and
         not os.path.exists(f'{HOME}/a/started'), (r.returncode, r.stderr))
+
+  write({'a': bash('true', link = {'b': 80}), 'b': bash('true', use = ['_host'])}, rules = {'_host': [{'net': 'host'}]})
+  r = sbx('run', NAME)
+  check('link with net: host refused', r.returncode == 1 and 'one has "net: host"' in r.stderr, (r.returncode, r.stderr))
+
+  with open(CONFIG, 'w') as f:
+    json.dump({'imports': ['global'], 'use': ['common'], 'command': ['true'], 'link': {'b': 80}}, f)
+  r = sbx('run', NAME)
+  check('link without containers refused', r.returncode == 1 and '"link" is for containers' in r.stderr, r.stderr)
 
   write({'a': bash('true'), 'b': bash('true', use = ['nonexistent'])})
   r = sbx('run', NAME)

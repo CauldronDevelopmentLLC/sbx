@@ -21,6 +21,8 @@ import traceback
 import ipaddress
 import signal
 import time
+import selectors
+import threading
 import urllib.parse
 import base64
 import hashlib
@@ -63,9 +65,6 @@ CGROUP_FILES   = {'cpuset': 'cpuset.cpus', 'cpu': 'cpu.max', # <controller>.*
                   'swap': 'memory.swap.max', 'pids': 'pids.max'}
 CGROUP_ROOT    = '/sys/fs/cgroup'
 IMAGE_KEYS     = ('update-hook', 'update-use') # Only in image definitions
-NET_SETTINGS   = {'net': 'net', 'allow_net': 'allow-net', # Attribute -> action
-                  'host_ports': 'host-port', 'listen_ports': 'listen-port',
-                  'proxies': 'proxy'}
 
 
 class SBError(Exception): pass
@@ -81,6 +80,43 @@ libc = ctypes.CDLL(None, use_errno = True)
 class Dumper(yaml.Dumper):
   def increase_indent(self, flow = False, indentless = False):
     return super().increase_indent(flow, False)
+
+
+def close_except(*keep):
+  '''Close every fd but those in keep.'''
+  last = -1
+  for fd in sorted(keep) + [os.sysconf('SC_OPEN_MAX')]:
+    os.closerange(last + 1, fd)
+    last = fd
+
+
+def port_range(spec):
+  '''The ports in a spec from parse_ports().'''
+  first, _, last = spec.partition('-')
+  return range(int(first), int(last or first) + 1)
+
+
+def pump(src, dst):
+  '''Copy src to dst until EOF, see SBX.start_relay().'''
+  try:
+    while data := src.recv(1 << 16): dst.sendall(data)
+    dst.shutdown(socket.SHUT_WR)
+  except OSError:
+    for sock in (src, dst):
+      try: sock.shutdown(socket.SHUT_RDWR)
+      except OSError: pass
+
+
+def relay(conn, netns, port):
+  '''Connect conn to port on localhost in netns.'''
+  try:
+    os.setns(netns, os.CLONE_NEWNET) # This thread's only
+    with conn, socket.create_connection(('localhost', port)) as peer:
+      thread = threading.Thread(target = pump, args = (peer, conn))
+      thread.start()
+      pump(conn, peer)
+      thread.join()
+  except OSError: pass
 
 
 def fork_and_write(data):
@@ -231,6 +267,9 @@ class SBX:
     self.containers       = {} # Name -> [(config, section)] in load order
     self.image_def        = None # Name, when loading its definition
     self.net_pipes        = None # A container's, see share_net()
+    self.userns           = None # A container's, the sandbox's holder pidfd
+    self.links            = {} # Container -> ports, see setup_net()
+    self.nets             = {} # Container -> its holder's PID, see share_net()
     self.late_args        = [] # bwrap arguments after the rules'
     self.uses             = [] # (config, rules) in load order
     self.local_uses       = []
@@ -1065,11 +1104,12 @@ class SBX:
       print('WARNING: Failed to revoke X11 cookie', file = sys.stderr)
 
 
-  def start_holder(self, wait):
+  def start_holder(self, wait, net = True):
     '''A process owning the user and net namespaces bwrap joins, so the
-    network is configured before bwrap starts.  It lives until EOF on "wait",
-    when every process in the sandbox has exited, see watch_sandbox(), and
-    pasta exits with it.'''
+    network is configured before bwrap starts.  A container's joins the
+    sandbox's user namespace, see run_containers(), whose holder has no
+    network.  It lives until EOF on "wait", when every process in the sandbox
+    has exited, see watch_sandbox(), and pasta exits with it.'''
     r, w = os.pipe()
     uid, gid = os.getuid(), os.getgid()
 
@@ -1078,13 +1118,15 @@ class SBX:
       try:
         os.setsid() # Not stopped by the terminal's SIGINT
         os.close(r)
-        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
-        for name, data in (('uid_map', f'{uid} {uid} 1'), ('setgroups', 'deny'),
-                           ('gid_map', f'{gid} {gid} 1')):
-          with open(f'/proc/self/{name}', 'w') as f: f.write(data)
+        if self.userns is None:
+          os.unshare(os.CLONE_NEWUSER)
+          for name, data in (('uid_map', f'{uid} {uid} 1'),
+                             ('setgroups', 'deny'), ('gid_map', f'{gid} {gid} 1')):
+            with open(f'/proc/self/{name}', 'w') as f: f.write(data)
+        else: os.setns(self.userns, os.CLONE_NEWUSER)
+        if net: os.unshare(os.CLONE_NEWNET)
         os.write(w, b'x')
-        os.closerange(0, wait) # Holds no pipes the run waits on
-        os.closerange(wait + 1, os.sysconf('SC_OPEN_MAX'))
+        close_except(wait) # Holds no pipes the run waits on
         while os.read(wait, 4096): pass # EOF
       except OSError as e: os.write(w, str(e).encode())
       finally: os._exit(0)
@@ -1099,25 +1141,86 @@ class SBX:
     return pid
 
 
-  def share_net(self):
-    '''A container sends its network settings to the sandbox's sbx, which
-    checks they match the other containers' and starts the network, see
-    run_containers(), and gets the holder's PID, 0 for the host's network.'''
-    self.net = self.net or 'isolated'
-    w, r = self.net_pipes
-    with open(w, 'wb') as f:
-      pickle.dump(tuple(getattr(self, key) for key in NET_SETTINGS), f)
-    pid = os.read(r, 64)
+  def start_relay(self, nets, links, wait):
+    '''Connections to a linked port on a container's localhost, relayed to
+    the linked container's, in the networks of the sandbox's user namespace.
+    Lives until EOF on "wait", like the holder.'''
+    r, w = os.pipe()
+
+    if os.fork() == 0:
+      try:
+        os.setsid()
+        os.close(r)
+        os.setns(self.holder, os.CLONE_NEWUSER) # Before any thread
+        netns = {name: os.open(f'/proc/{pid}/ns/net', os.O_RDONLY)
+                 for name, pid in nets.items() if pid}
+        sel = selectors.DefaultSelector()
+        sel.register(wait, selectors.EVENT_READ)
+
+        for client, server, ports in links:
+          os.setns(netns[client], os.CLONE_NEWNET)
+          for port in (p for spec in ports for p in port_range(spec)):
+            for family, addr in ((socket.AF_INET, '127.0.0.1'),
+                                 (socket.AF_INET6, '::1')):
+              sock = socket.socket(family)
+              sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              try: sock.bind((addr, port))
+              except OSError as e:
+                if family == socket.AF_INET6 and \
+                   e.errno == errno.EADDRNOTAVAIL: continue # No IPv6
+                raise OSError(e.errno, f'Container "{client}" port {port} for '
+                              f'"{server}": {e.strerror}')
+              sock.listen()
+              sel.register(sock, selectors.EVENT_READ, (netns[server], port))
+
+        os.write(w, b'x')
+        close_except(wait, *netns.values(),
+                     *(key.fd for key in sel.get_map().values()), sel.fileno())
+
+        while True:
+          for key, _ in sel.select():
+            if key.fd == wait:
+              if not os.read(wait, 4096): os._exit(0) # EOF
+              continue
+            conn, _ = key.fileobj.accept()
+            threading.Thread(target = relay, args = (conn, *key.data),
+                             daemon = True).start()
+
+      except OSError as e: os.write(w, str(e).encode())
+      finally: os._exit(0)
+
+    os.close(w)
+    msg = os.read(r, 4096)
     os.close(r)
-    if not pid: os._exit(1) # The sandbox's sbx reports why
-    if int(pid): self.holder = os.pidfd_open(int(pid))
+    if msg != b'x': raise SBError(f'Failed to link containers: {msg.decode()}')
+
+
+  def share_net(self, pid):
+    '''A container sends its network's holder, 0 for the host's network, and
+    its links to the sandbox's sbx, which starts the relay, see
+    run_containers(), and gets every container's holder.'''
+    w, r = self.net_pipes # One object each way, forks may hold copies
+    with open(w, 'wb') as f: pickle.dump((pid, self.links), f)
+    with open(r, 'rb') as f:
+      try: self.nets = pickle.load(f)
+      except EOFError: os._exit(1) # The sandbox's sbx reports why
 
 
   def setup_net(self):
     self.net = self.net or 'isolated'
-    if self.net == 'host': return
-    if self.holder is None: self.start_net(self.start_holder(self.sync_r))
-    if self.net == 'none': return
+
+    # Ports of other containers' localhost reachable on this one's
+    links = self.config.get('link', {})
+    if not isinstance(links, dict):
+      raise SBError('"link" requires {<container>: <ports>}')
+    if links and not self.net_pipes: raise SBError('"link" is for containers')
+    for name, ports in links.items():
+      self.add_ports(self.links.setdefault(str(name), set()), 'link', ports)
+
+    pid = 0
+    if self.net != 'host': self.start_net(pid := self.start_holder(self.sync_r))
+    if self.net_pipes: self.share_net(pid)
+    if self.net in ('host', 'none'): return
 
     # DNS via pasta, the host's resolver may be on a blocked network
     try:
@@ -1131,7 +1234,9 @@ class SBX:
 
   def wait_port(self):
     '''Wait until "wait-port", a TCP port on localhost in the sandbox's
-    network, accepts connections, e.g. another container's server.'''
+    network, accepts connections, e.g. another container's server.  A linked
+    port is checked in the linked container's network, where the server is,
+    since the relay accepts connections before it connects them.'''
     wait = self.config.get('wait-port')
     if wait is None: return
     if not isinstance(wait, dict): wait = {'port': wait}
@@ -1140,13 +1245,17 @@ class SBX:
     except (KeyError, ValueError):
       raise SBError('"wait-port" requires a port or {port, timeout}')
 
+    linked = next((self.nets[name] for name, ports in self.links.items()
+                   if any(port in port_range(p) for p in ports)), None)
+
     child = os.fork()
     if child == 0:
       code = 1
       try:
         libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
-        if self.holder is not None:
-          os.setns(self.holder, os.CLONE_NEWUSER | os.CLONE_NEWNET)
+        holder = self.holder if linked is None else os.pidfd_open(linked)
+        if holder is not None:
+          os.setns(holder, os.CLONE_NEWUSER | os.CLONE_NEWNET)
         end = time.monotonic() + timeout
         while time.monotonic() < end:
           try:
@@ -1579,6 +1688,7 @@ class SBX:
     # Held by the containers' sbx and their watch_sandbox(), see start_holder()
     hold_r, hold_w = os.pipe()
     children, fds = [], [hold_r] # fds: held here, closed in the children
+    self.start_holder(hold_r, net = False) # The containers' user namespace
 
     for name in self.containers:
       settings_r, settings_w = os.pipe()
@@ -1587,7 +1697,7 @@ class SBX:
         for fd in fds: os.close(fd)
         libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
         sbx = self.container(name)
-        sbx.net_pipes = settings_w, pid_r
+        sbx.net_pipes, sbx.userns = (settings_w, pid_r), self.holder
         sbx.run_sandbox()
 
       child = fork_sbx(f'Container "{name}"', run)
@@ -1596,32 +1706,25 @@ class SBX:
       fds += [settings_r, pid_w]
       children.append((name, child, settings_r, pid_w))
 
-    # The network, once the containers' settings match
-    settings = []
-    for _, _, r, _ in children:
-      with open(r, 'rb') as f: data = f.read()
-      if not data: sys.exit(1) # The container reported why
-      settings.append(pickle.loads(data))
+    # Each container's network, then the relay between linked ones
+    nets, links = {}, []
+    for name, _, r, _ in children:
+      with open(r, 'rb') as f:
+        try: nets[name], container_links = pickle.load(f)
+        except EOFError: sys.exit(1) # The container reported why
+      links += [(name, *link) for link in container_links.items()]
 
-    def fmt(key, value):
-      if key == 'net': return value
-      if key == 'allow_net': value = (f'{n}:{p}' if p else n for n, p in value)
-      return ', '.join(sorted(map(str, value))) or 'none'
+    for client, server, _ in links:
+      if server not in nets:
+        raise SBError(f'Container "{client}" links to unknown "{server}"')
+      if not (nets[client] and nets[server]):
+        raise SBError(f'Containers "{client}" and "{server}" are linked, but '
+                      'one has "net: host"')
 
-    for (name, *_), other in zip(children[1:], settings[1:]):
-      for key, a, b in zip(NET_SETTINGS, settings[0], other):
-        if a != b:
-          raise SBError(f'Containers "{children[0][0]}" and "{name}" share '
-                        f'a network but differ in "{NET_SETTINGS[key]}": '
-                        f'{fmt(key, a)} and {fmt(key, b)}')
-
-    for key, value in zip(NET_SETTINGS, settings[0]): setattr(self, key, value)
-    pid = 0
-    if self.net != 'host': self.start_net(pid := self.start_holder(hold_r))
+    if links: self.start_relay(nets, links, hold_r)
     os.close(hold_r)
-    for _, _, r, w in children:
-      os.write(w, str(pid).encode())
-      os.close(w)
+    for _, _, _, w in children:
+      with open(w, 'wb') as f: pickle.dump(nets, f)
 
     # Wait for all, SIGTERM or SIGINT stops them
     def stop(*_):
@@ -1665,7 +1768,6 @@ class SBX:
     for origin, rules in self.uses + self.local_uses:
       self.apply_rule(rules, origin)
     self.cmd_args += self.late_args
-    if self.net_pipes: self.share_net()
     self.setup_seccomp()
     self.sync_r, self.sync_w = os.pipe() # See watch_sandbox()
     self.setup_portal()
