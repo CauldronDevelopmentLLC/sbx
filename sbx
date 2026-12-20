@@ -683,7 +683,7 @@ class SBX:
       return
 
     # Rule names can contain variable references
-    rules = self.expand(rule)
+    rule = self.expand(rule)
 
     # Private rules are found in the config of the rule using them
     key = (origin or self.origin, rule) if rule.startswith('_') else rule
@@ -718,7 +718,8 @@ class SBX:
 
   def add_perms(self, params):
     if isinstance(params, dict) and 'perms' in params:
-      self.cmd_args.extend(('--perms', f'0{int(params['perms'], 0):o}'))
+      perms = int(str(params['perms']), 0) # YAML reads 0700 as 448
+      self.cmd_args.extend(('--perms', f'0{perms:o}'))
 
 
   def action_use(self, params): self.apply_rule(params)
@@ -1074,7 +1075,7 @@ class SBX:
           raise SBError(f'"{path}" is not in a path "request" allows' +
                         (' read-write' if rw else ''))
 
-      return {**params, 'path': path, 'dst': dst}
+      return {**params, 'path': path} # Bound there, as sbx-broker binds
 
     if name == 'allow-net':
       try: net, port = parse_allow_net(self.expand(params))

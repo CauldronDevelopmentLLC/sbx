@@ -39,6 +39,13 @@ try:
   check('host paths use the host\'s home, sandbox paths its HOME',
         r.stdout == '/home/inside\nbound\nfile\ndir\n/home/inside/dst\ntmpfs\n', (r.stdout, r.stderr))
 
+  with open(CONFIG, 'w') as f: # YAML
+    f.write('{imports: [global], use: [common, $SBX_TEST_RULE], command: [bash, -c, "stat -c %a ~/d"], '
+            'rules: {_paths: [{env: {HOME: /home/inside}}, {dir: {path: ~/d, perms: 0700}}]}}')
+  r = subprocess.run([SBX, 'run', NAME], capture_output = True, text = True, timeout = 60,
+                     env = {**os.environ, 'HOME': tmp, 'SBX_TEST_RULE': '_paths'})
+  check('rule names reference variables, YAML octal perms', r.stdout == '700\n', (r.stdout, r.stderr))
+
 finally: shutil.rmtree(tmp, ignore_errors = True)
 
 sys.exit(1 if fails else 0)

@@ -534,7 +534,6 @@ class Requests:
     try: params = self.sbx.check_grant(name, params)
     except sbx.SBError as e: return refused(str(e))
     if name not in self.kinds: return refused(f'"{name}" needs "net: isolated"')
-    if name == 'bind': del params['dst'] # Bound at the resolved path
 
     now = datetime.datetime.now().replace(microsecond = 0)
     for grant in self.grants(now):
@@ -581,7 +580,6 @@ class Requests:
       if name not in self.kinds: continue
       try: params = self.sbx.check_grant(name, params)
       except sbx.SBError: continue
-      if name == 'bind': del params['dst']
       grants[self.key(name, params)] = name, params
     return grants
 

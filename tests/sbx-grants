@@ -176,7 +176,8 @@ try:
   state = (f'for i in $(seq 120); do echo "$(cat {A}/live/x 2>/dev/null || echo -) $(cat {A}/rw/x 2>/dev/null || echo -) '
            f'$(cat {A}/exp/x 2>/dev/null || echo -) $(cat {tmp}/other/x 2>/dev/null || echo -) '
            f'$(test -c /dev/net/tun && echo dev || echo -) $(touch {A}/live/w 2>/dev/null && echo w || echo -)"; sleep 0.25; done')
-  rw = {'bind': {'path': f'{A}/rw', 'read-write': True}}
+  os.symlink(f'{A}/rw', f'{A}/rwlink')
+  rw = {'bind': {'path': f'{A}/rwlink', 'read-write': True}} # Bound at the resolved path
   grants(NAME, rw)
   config(state)
   p = subprocess.Popen([SBX, 'run', NAME], stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
