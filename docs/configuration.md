@@ -298,20 +298,19 @@ is mounted at its resolved path, in a mount point sbx creates if needed, which
 fails under a read-only path.
 
 A sandbox with ``request`` can ask for grants itself, the user approving each
-in a dialog, see [Requests](security.md#requests).  In the sandbox:
+in a dialog, see [Requests](security.md#requests).  It speaks HTTP on the
+socket in ``$SBX_REQUEST``, e.g. with ``curl``, which answers ``GET /`` with
+how to ask:
 
 ```sh
-sbx-request limits                      # What it may ask for
-sbx-request -r "<why>" bind [-w] <path> # -w for read-write
-sbx-request dev <device>
-sbx-request allow-net <net>
-sbx-request host-port <ports>
-sbx-request listen-port <ports>
+curl --unix-socket "$SBX_REQUEST" http://sbx/        # How to ask
+curl --unix-socket "$SBX_REQUEST" http://sbx/limits  # What it may ask for
+curl --unix-socket "$SBX_REQUEST" http://sbx/ \
+  -d '{"bind": {"path": "~/data", "read-write": true}, "reason": "<why>"}'
 ```
 
-``sbx-request`` exits with 0 if granted, 1 if refused.  It needs the host's
-``/usr/local/bin``, or speak its protocol on the socket in ``$SBX_REQUEST``,
-see ``sbx-broker``.
+A request is one action, as in the grants file.  It is answered, once the user
+has, with status 200 if granted, 403 if refused, and JSON.
 
 # Actions
 
@@ -425,8 +424,10 @@ Enable portals, see [D-Bus and portals](security.md#d-bus-and-portals).
 ### ``proc: <path> | {path: <path>, perms: <perms>}``
 Mount a new ``/proc``.
 
-### ``request: {<action>: <limits>...}``
-What may be granted, see *Grants*.  Rules add to the limits.
+### ``request: all | {<action>: <limits>...}``
+What may be granted, see *Grants*.  Rules add to the limits.  ``all`` allows
+asking for anything but what is never granted: any path, read-only or
+read-write, device, network or port.
 
 - ``bind: [<path>...]`` - Read-only binds of these paths or paths under them.
 - ``bind-rw: [<path>...]`` - Read-write binds, or read-only, likewise.

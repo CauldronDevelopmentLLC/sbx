@@ -81,6 +81,9 @@ CGROUP_ROOT    = '/sys/fs/cgroup'
 IMAGE_KEYS     = ('update-hook', 'update-use') # Only in image definitions
 REQUESTS       = ('bind', 'bind-rw', 'dev', 'allow-net', 'host-port',
                   'listen-port') # Limits of "request"
+REQUEST_ALL    = {'bind': '/', 'bind-rw': '/', 'dev': '/dev/*', # "request: all"
+                  'allow-net': ['0.0.0.0/0', '::/0'], 'host-port': '1-65535',
+                  'listen-port': '1-65535'}
 GRANT_KEYS     = ('granted', 'expires', 'reason') # Besides a grant's action
 # Never granted, nor what is in or contains them, see SBX.check_grant()
 NEVER_GRANTED  = (
@@ -1017,8 +1020,10 @@ class SBX:
 
   def action_request(self, params):
     '''What the sandbox may ask sbx-broker for, see check_grant().'''
+    if params == 'all': params = REQUEST_ALL
     if not isinstance(params, dict) or not params.keys() <= set(REQUESTS):
-      raise SBError(f'"request" requires a dict of {", ".join(REQUESTS)}')
+      raise SBError(f'"request" requires "all" or a dict of '
+                    f'{", ".join(REQUESTS)}')
 
     for name, limits in params.items():
       for limit in limits if isinstance(limits, list) else [limits]:
@@ -1051,6 +1056,7 @@ class SBX:
          not params.keys() <= {'path', 'read-write', 'dev'}:
         raise SBError('"bind" grants require {path, read-write, dev}')
       dst  = self.expand_path(params['path'])
+      if not os.path.isabs(dst): raise SBError(f'"{dst}" is not absolute')
       path = os.path.realpath(dst)
       if self.never_granted(path): raise SBError(f'"{path}" is never granted')
 

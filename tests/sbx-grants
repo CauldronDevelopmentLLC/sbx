@@ -5,7 +5,7 @@ limits, sbx grant, and requests to sbx-broker.  The dialog is not tested.'''
 import os, sys, json, time, shlex, shutil, socket, datetime, threading, subprocess, tempfile
 
 SBX  = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sbx')
-REQ  = 'python3 /tmp/sbx-request'
+CURL = 'curl -sS --unix-socket "$SBX_REQUEST" -w "%{http_code}\\n"' # Prints the reply, then its status
 NAME = 'sbx-grants-test'
 
 tmp = tempfile.mkdtemp(prefix = 'sbx-grants-')
@@ -31,12 +31,23 @@ def sbx(*args, env = {}):
 def config(script, request = True, net = None):
   limits = {'bind': ['~/allowed'], 'bind-rw': ['~/allowed/rw'], 'dev': ['/dev/net/*'],
             'allow-net': ['10.0.0.0/8', 'fd00::/8'], 'host-port': ['3000-3999'], 'listen-port': ['3000-3999']}
-  client = {'bind': {'path': f'{os.path.dirname(SBX)}/sbx-request', 'dst': '/tmp/sbx-request'}}
   os.makedirs(os.path.dirname(CONFIG), exist_ok = True)
   with open(CONFIG, 'w') as f: # YAML
     json.dump({'imports': ['global'], 'use': ['common', '_request'], 'command': ['bash', '-c', script],
-               'rules': {'_request': [client] + ([{'request': limits}] if request else []) +
+               'rules': {'_request': ([{'request': limits if request is True else request}] if request else []) +
                          ([{'net': net}] if net else [])}}, f)
+
+def ask(action, *opts):
+  '''A command asking sbx-broker for action, JSON.'''
+  return f'{CURL} {" ".join(opts)} http://sbx/ -d {shlex.quote(json.dumps(action))}'
+
+def replies(out):
+  '''Each reply's JSON, or None, and status, of commands from ask().'''
+  lines, result = out.splitlines(), []
+  while lines:
+    reply = json.loads(lines.pop(0)) if lines[0].startswith('{') else None
+    result.append((reply, lines.pop(0)))
+  return result
 
 def grants(name, *items):
   path = f'{GRANTS}/{name}.yml'
@@ -119,28 +130,38 @@ try:
     procs.append(subprocess.Popen(['Xvfb', ':98'], stderr = subprocess.DEVNULL))
     os.environ['DISPLAY'] = ':98'
   grants(NAME, {'bind': {'path': f'{tmp}/allowed/rw', 'read-write': True}})
-  invalid = ('python3 -c "import os, socket; s = socket.socket(socket.AF_UNIX); s.connect(os.environ[\'SBX_REQUEST\']); '
-             's.sendall(b\'[1\\n\'); print(s.recv(200).decode())"')
-  config(f'{REQ} limits; {REQ} bind {tmp}/other; echo "outside $?"; {REQ} bind {tmp}/.ssh; echo "never $?"; '
-         f'{REQ} -r why bind -w {tmp}/allowed/rw; echo "granted $?"; timeout 2 {REQ} bind {tmp}/allowed; echo "asks $?"; '
-         f'{invalid}')
+  bind = lambda path, **opts: {'bind': {'path': path, **opts}}
+  config('; '.join((f'{CURL} http://sbx/limits', ask(bind(f'{tmp}/other')), ask(bind(f'{tmp}/.ssh')),
+                    ask({**bind(f'{tmp}/allowed/rw', **{'read-write': True}), 'reason': 'why'}),
+                    ask(bind(f'{tmp}/allowed'), '-m 2'), ask(bind('allowed')), f"{CURL} http://sbx/ -d '[1'",
+                    f'{CURL} http://sbx/')))
   r = sbx('run', NAME)
-  check('limits', f'"{tmp}/allowed/rw"' in r.stdout and '"3000-3999"' in r.stdout, r.stdout)
-  check('a request beyond the limits is refused', 'outside 1' in r.stdout and
-        f'Refused: "{tmp}/other" is not in a path' in r.stderr, r)
-  check('a request never granted is refused', 'never 1' in r.stdout and f'"{tmp}/.ssh" is never granted' in r.stderr, r)
-  check('a request granted before is granted, bound at start', 'Granted, now\ngranted 0' in r.stdout, r)
-  check('a request waits for the dialog', 'asks 124' in r.stdout, r)
-  check('an invalid request', 'Invalid request' in r.stdout, r.stdout)
+  out = r.stdout.split('\n', 13)
+  (limits, code), outside, never, granted, asks, relative, invalid = replies('\n'.join(out[:13]))
+  check('limits', code == '200' and limits['bind-rw'] == [f'{tmp}/allowed/rw'] and limits['host-port'] == ['3000-3999'], r)
+  check('a request beyond the limits is refused', outside == ({'granted': False, 'error': f'"{tmp}/other" is not in a path '
+                                                                '"request" allows'}, '403'), outside)
+  check('a request never granted is refused', never == ({'granted': False, 'error': f'"{tmp}/.ssh" is never granted'}, '403'), never)
+  check('a request granted before is granted, bound at start', granted == ({'granted': True, 'expires': None, 'live': True}, '200'), granted)
+  check('a request waits for the dialog', asks == (None, '000'), asks)
+  check('a relative path is refused', relative == ({'granted': False, 'error': '"allowed" is not absolute'}, '403'), relative)
+  check('an invalid request', invalid[1] == '400' and 'Invalid request' in invalid[0]['error'], invalid)
+  check('GET / tells how to ask', out[-1].startswith('Ask the user') and out[-1].endswith('\n200\n'), out[-1])
 
-  config(f'{REQ} bind {tmp}/allowed; echo "asks $?"')
+  config(ask(bind(f'{tmp}/allowed')))
   r = sbx('run', NAME, env = {'DISPLAY': '', 'WAYLAND_DISPLAY': ''})
-  check('without a display requests are refused', 'asks 1' in r.stdout and 'Refused: No display' in r.stderr and
+  check('without a display requests are refused', replies(r.stdout) == [({'granted': False, 'error': 'No display'}, '403')] and
         'WARNING: No display' in r.stderr, r)
 
-  config(f'printenv SBX_REQUEST || echo unset; {REQ} limits; echo "client $?"', request = False)
+  config(f'printenv SBX_REQUEST || echo unset', request = False)
   r = sbx('run', NAME)
-  check('no request socket without "request"', 'unset\nclient 2' in r.stdout and 'may not ask' in r.stderr, r)
+  check('no request socket without "request"', r.stdout == 'unset\n', r)
+
+  config('; '.join((f'{CURL} http://sbx/limits', ask(bind(f'{tmp}/other'), '-m 2'), ask(bind(f'{tmp}/.ssh')))), request = 'all')
+  r = sbx('run', NAME)
+  (limits, _), asks, never = replies(r.stdout)
+  check('"request: all"', limits['bind-rw'] == ['/'] and limits['allow-net'] == ['0.0.0.0/0', '::/0'] and asks == (None, '000') and
+        never[1] == '403', r)
 
   # Binds follow the grants file while the sandbox runs
   for d in ('live', 'exp'):
@@ -183,10 +204,12 @@ try:
 
   # So do allow-net's rules, in the sandbox's network
   grants(NAME, {'allow-net': '10.1.2.3'})
-  config(f'{REQ} allow-net 10.1.2.3; for i in $(seq 120); do n=$({{ ip rule show pref 150; ip -6 rule show pref 150; }} | '
+  config(f'{ask({"allow-net": "10.1.2.3"})}; for i in $(seq 120); do n=$({{ ip rule show pref 150; ip -6 rule show pref 150; }} | '
          'grep -o "all to [^ ]*" | cut -c8- | sort | paste -sd, -); echo "${n:--}"; sleep 0.25; done')
   p = subprocess.Popen([SBX, 'run', NAME], stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
-  check('a request granted before is granted, applied at start', p.stdout.readline() == 'Granted, now\n')
+  line = p.stdout.readline() + p.stdout.readline()
+  check('a request granted before is granted, applied at start', replies(line) == [({'granted': True, 'expires': None, 'live': True},
+                                                                                   '200')], line)
   check('allow-net at start', until('10.1.2.3').strip() == '10.1.2.3')
   grants(NAME, {'allow-net': '10.1.2.3'}, {'allow-net': '10.4.0.0/16:443'}, {'allow-net': 'fd00::/16'},
          {'allow-net': '192.168.1.1'})
@@ -257,9 +280,10 @@ for i in range(160):
   log = open(LOG).read()
   check('no ports failed', 'Cannot' not in log, log + err)
 
-  config(f'{REQ} listen-port 3083; echo "asks $?"', net = 'none')
+  config(ask({'listen-port': 3083}), net = 'none')
   r = sbx('run', NAME)
-  check('network grants need "net: isolated"', 'asks 1' in r.stdout and '"listen-port" needs "net: isolated"' in r.stderr, r)
+  check('network grants need "net: isolated"', replies(r.stdout) == [({'granted': False, 'error': '"listen-port" needs "net: isolated"'},
+                                                                      '403')], r)
 
 finally:
   for p in procs: p.terminate()

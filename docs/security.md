@@ -228,8 +228,10 @@ be reachable, see *Network*.
 
 With the ``request`` action, a sandbox may ask for more access, e.g. a path or
 a port, within the limits it gives, see
-[Grants](configuration.md#grants).  Requests beyond them, or for what is never
-granted, are refused without asking.  Others need approval in a dialog, see
+[Grants](configuration.md#grants).  It asks on a Unix socket of its own, so
+``sbx-broker`` knows which sandbox asks.  Requests beyond the limits, or for
+what is never granted, are refused without asking, so with ``request: all``
+the dialog is the check.  Others need approval in a dialog, see
 *Dialogs*, which shows what was checked, e.g. the resolved path, read-only or
 read-write, and last, as the sandbox's, its reason:
 

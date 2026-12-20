@@ -11,11 +11,8 @@ which covers every key and server.  The server is named if the host's agent
 verified the client's session-bind, the request is for that session and the
 server's key is in known_hosts.
 
-Requests: one JSON object per line, an action as in a grants file with an
-optional "reason", e.g. {"bind": {"path": "~/data"}, "reason": "..."}, each
-answered with {"granted": true, "expires": <time or null>} or {"granted":
-false, "error": <why>}.  {"limits": null} is answered with the sandbox's
-"request" limits.  Requests beyond them, or for what is never granted, are
+Requests: HTTP on the socket, see USAGE, which GET / answers.  Requests
+beyond the sandbox's "request" limits, or for what is never granted, are
 refused without asking, see sbx's check_grant().  The dialog offers deny,
 allow permanently, or allow or deny for some time, the latter for every
 request.  A grant is added to the sandbox's grants file.  Granted again, it
@@ -74,7 +71,7 @@ FAILURE, SUCCESS, REQUEST_IDENTITIES, IDENTITIES_ANSWER, SIGN_REQUEST, \
 SESSION_BIND = b'session-bind@openssh.com'
 MAX_MSG      = 256 * 1024 # As OpenSSH's agent
 
-MAX_REQUEST  = 4096 # Bytes, a JSON line
+MAX_REQUEST  = 4096 # Bytes, of the header or the body
 MAX_REASON   = 500  # Characters shown
 TICK         = 2    # Seconds between checks of the grants file
 NET_GRANTS   = ('allow-net', 'host-port', 'listen-port') # In its network
@@ -136,6 +133,31 @@ def recv_msg(sock):
 
 def send_msg(sock, msg): sock.sendall(struct.pack('>I', len(msg)) + msg)
 def string(data): return struct.pack('>I', len(data)) + data
+USAGE = '''\
+Ask the user for more access for this sandbox, in a dialog on the host.  POST
+one action, as in sbx's grants files, and why, shown to the user.  The answer
+waits for the user.
+
+  curl --unix-socket "$SBX_REQUEST" http://sbx/limits  # What may be asked for
+  curl --unix-socket "$SBX_REQUEST" http://sbx/ -d '{"bind": {"path": "~/data"},
+    "reason": "Training data"}'
+
+Actions, paths absolute or in ~:
+  {"bind": {"path": "<path>"}}                      Read-only, at the same path
+  {"bind": {"path": "<path>", "read-write": true}}  Read-write
+  {"bind": {"path": "/dev/<device>", "dev": true}}  A device
+  {"allow-net": "<cidr>" | "<addr>:<port>"}         A network or host's port
+  {"host-port": "<port>[-<last>]"}                  Host's localhost ports here
+  {"listen-port": "<port>[-<last>]"}                Ports here on host 127.0.0.1
+
+Answers, JSON:
+  200 {"granted": true, "expires": <time or null>, "live": <applied now>}
+  403 {"granted": false, "error": "<why>"}
+  400 {"granted": false, "error": "Invalid request: <why>"}
+'''
+STATUS = {200: 'OK', 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found'}
+
+
 def refused(error): return {'granted': False, 'error': error}
 
 
@@ -458,23 +480,46 @@ class Requests:
 
 
   def serve(self, client):
+    '''One HTTP request.'''
     with client, client.makefile('rwb') as f:
       try:
-        while line := f.readline(MAX_REQUEST + 1):
-          if MAX_REQUEST < len(line): raise ValueError('Request too long')
-          try: reply = self.request(json.loads(line))
-          except (ValueError, sbx.SBError) as e:
-            reply = refused(f'Invalid request: {e}')
-          f.write(json.dumps(reply, default = str).encode() + b'\n')
+        head = b''
+        while (line := f.readline(MAX_REQUEST)).strip():
+          head += line
+          if MAX_REQUEST <= len(head): raise ValueError('Header too long')
+        method, path, *_ = head.decode().split(' ', 2) + ['']
+        headers = dict(l.split(':', 1) for l in head.decode().splitlines()[1:])
+        headers = {k.strip().lower(): v.strip() for k, v in headers.items()}
+        length = int(headers.get('content-length', 0))
+        if not 0 <= length <= MAX_REQUEST: raise ValueError('Body too long')
+        if headers.get('expect', '').lower() == '100-continue':
+          f.write(b'HTTP/1.1 100 Continue\r\n\r\n')
           f.flush()
+
+        status, reply = self.answer(method, path, f.read(length))
+        body = reply if isinstance(reply, str) else \
+          json.dumps(reply, default = str) + '\n'
+        kind = 'text/plain' if isinstance(reply, str) else 'application/json'
+        f.write(f'HTTP/1.0 {status} {STATUS[status]}\r\nContent-Type: {kind}'
+                f'\r\nContent-Length: {len(body.encode())}\r\n'
+                f'Connection: close\r\n\r\n{body}'.encode())
       except (OSError, ValueError) as e: self.broker.log(f'Client: {e}')
+
+
+  def answer(self, method, path, body):
+    '''HTTP status and a reply, see USAGE.'''
+    if method == 'GET' and path == '/': return 200, USAGE
+    if method == 'GET' and path == '/limits':
+      return 200, {n: sorted(l) for n, l in self.sbx.requests.items()}
+    if method != 'POST' or path != '/': return 404, refused('See GET /')
+    try: reply = self.request(json.loads(body))
+    except (ValueError, sbx.SBError) as e:
+      return 400, refused(f'Invalid request: {e}')
+    return 200 if reply['granted'] else 403, reply
 
 
   def request(self, req):
     if not isinstance(req, dict): raise ValueError('not an object')
-    if req.keys() == {'limits'}:
-      return {'limits': {n: sorted(l) for n, l in self.sbx.requests.items()}}
-
     reason = req.pop('reason', '')
     if not isinstance(reason, str) or len(req) != 1:
       raise ValueError('one action and an optional "reason" string')
