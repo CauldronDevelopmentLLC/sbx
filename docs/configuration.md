@@ -256,6 +256,39 @@ over ``<path>``.  ``<path>`` should be where the sandbox can't write.
 
 Requires Linux 5.14+, for ``cgroup.kill``.
 
+## Grants
+
+A grant adds access to a sandbox, or a container, at its next start.  Grants
+are in ``~/.local/share/sbx/grants/<sandbox>.yml``, or
+``<sandbox>/<container>.yml``, where no sandbox can reach them.  Each is one
+action with when it was granted, when it expires, if ever, and why:
+
+```yaml
+grants:
+  - bind: {path: ~/datasets/imagenet}
+    granted: 2026-12-20 16:02:11
+    expires: 2026-12-21 16:02:11
+    reason: Training data
+  - listen-port: 3000
+```
+
+Only what the sandbox's ``request`` actions allow is granted, so narrowing
+them takes grants away.  Others are skipped with a warning, as are paths which
+are never granted, whatever ``request`` says: sbx's config and data,
+``$XDG_RUNTIME_DIR``, ``/proc``, ``/sys``, ``~/.ssh``, ``~/.gnupg``, shell
+startup files, ``~/.config/autostart``, ``~/.config/systemd``, container
+engine sockets, ``/dev/uinput``, ``/dev/mem``, ``/dev/tty*`` and the like, and
+any path containing one of them, e.g. ``~``.  Paths are resolved, symlinks
+included, before they are checked and bound.  Expired grants are skipped.
+
+```sh
+sbx grant list [<sandbox>]          # Grants, numbered
+sbx grant revoke <sandbox> <n>...   # <sandbox>/<container> for a container's
+sbx grant edit <sandbox>
+```
+
+``sbx rename`` and ``sbx delete`` move or delete a sandbox's grants.
+
 # Actions
 
 ### ``allow-net: <net> | [<net>...]``
@@ -367,6 +400,27 @@ Enable portals, see [D-Bus and portals](security.md#d-bus-and-portals).
 
 ### ``proc: <path> | {path: <path>, perms: <perms>}``
 Mount a new ``/proc``.
+
+### ``request: {<action>: <limits>...}``
+What may be granted, see *Grants*.  Rules add to the limits.
+
+- ``bind: [<path>...]`` - Read-only binds of these paths or paths under them.
+- ``bind-rw: [<path>...]`` - Read-write binds, or read-only, likewise.
+- ``dev: [<glob>...]`` - Character devices matching, e.g. ``/dev/video*``.
+- ``allow-net: [<net>...]`` - ``allow-net`` within these networks, with the
+  port, if one is given.
+- ``host-port: [<ports>...]``, ``listen-port: [<ports>...]`` - Ports within
+  these.
+
+```yaml
+- request:
+    bind: [~/datasets]
+    dev: [/dev/video*]
+    listen-port: [3000-3999]
+```
+
+Granted, a path is bound at the same path, ``{path: <path>, read-write: true}``
+for read-write, ``{path: <device>, dev: true}`` for a device.
 
 ### ``proxy: <url> | true``
 Set ``http_proxy``, ``https_proxy``, ``ftp_proxy`` and their upper case forms

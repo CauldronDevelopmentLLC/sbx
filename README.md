@@ -120,6 +120,10 @@ installed ones.
 Their update-hooks run in a sandbox, see
 [Images](docs/configuration.md#images).
 
+``sbx grant list``, ``sbx grant revoke <name> <n>...`` and ``sbx grant edit
+<name>`` show and change the access granted to sandboxes beyond their config,
+see [Grants](docs/configuration.md#grants).
+
 ``sbx rename <old> <new>`` renames a sandbox's config and home.  Files shared
 with it through the file dialog are not carried over.
 

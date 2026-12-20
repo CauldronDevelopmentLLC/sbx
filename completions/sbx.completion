@@ -13,7 +13,7 @@ _sbx_configs() {
 _sbx_completions() {
   local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
   local CMDS="create run update rename list ps enter list-rules delete show"
-  CMDS+=" edit template image help"
+  CMDS+=" edit template image grant help"
   local LIB cmd word opts i n=0 dashes=0
 
   LIB="$(dirname "$(readlink -f "$(command -v sbx)")")"
@@ -83,6 +83,13 @@ _sbx_completions() {
       elif [ "${COMP_WORDS[2]}" != list ]; then
         COMPREPLY=( $(compgen -W "$(sbx image list 2>/dev/null |
                                     awk 'NR > 1 {print $1}')" -- "$cur") )
+      fi
+      ;;
+
+    grant) # Its subcommand, then a sandbox
+      if [ $n = 0 ]; then
+        COMPREPLY=( $(compgen -W "list revoke edit" -- "$cur") )
+      elif [ $n = 1 ]; then COMPREPLY=( $(compgen -W "$(sbx list)" -- "$cur") )
       fi
       ;;
 

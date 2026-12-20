@@ -33,5 +33,6 @@ check:
 	tests/sbx-update
 	tests/sbx-ssh
 	tests/sbx-paths
+	tests/sbx-grants
 
 .PHONY: install uninstall root check

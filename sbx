@@ -26,6 +26,11 @@ import threading
 import urllib.parse
 import base64
 import hashlib
+import glob
+import stat
+import fnmatch
+import datetime
+import contextlib
 from functools import reduce, cached_property
 from collections import defaultdict
 
@@ -43,6 +48,7 @@ SANDBOX_TEMPLATES = f'{XDG_CONFIG_HOME}/sbx/templates'
 SANDBOX_IMAGES    = f'{XDG_DATA_HOME}/sbx/images'
 IMAGE_CONFIGS     = f'{XDG_CONFIG_HOME}/sbx/images' # Image definitions
 LOCAL_CONFIG      = f'{XDG_CONFIG_HOME}/sbx/local.yml' # Used by all sandboxes
+GRANTS_ROOT       = f'{XDG_DATA_HOME}/sbx/grants' # <sandbox>[/<container>].yml
 APP_BASE       = 'org.sbx'
 SECCOMP_GROUPS = ('sockets', 'io-uring', 'keyring', 'userns')
 X11_SETTINGS   = ('keyboard-control', 'pointer-control', 'screen-saver')
@@ -65,6 +71,18 @@ CGROUP_FILES   = {'cpuset': 'cpuset.cpus', 'cpu': 'cpu.max', # <controller>.*
                   'swap': 'memory.swap.max', 'pids': 'pids.max'}
 CGROUP_ROOT    = '/sys/fs/cgroup'
 IMAGE_KEYS     = ('update-hook', 'update-use') # Only in image definitions
+REQUESTS       = ('bind', 'bind-rw', 'dev', 'allow-net', 'host-port',
+                  'listen-port') # Limits of "request"
+GRANT_KEYS     = ('granted', 'expires', 'reason') # Besides a grant's action
+# Never granted, nor what is in or contains them, see SBX.check_grant()
+NEVER_GRANTED  = (
+  f'{XDG_CONFIG_HOME}/sbx', f'{XDG_DATA_HOME}/sbx', '$XDG_RUNTIME_DIR', '/proc',
+  '/sys', '~/.ssh', '~/.gnupg', '~/.config/autostart', '~/.config/systemd',
+  '~/.profile', '~/.bashrc', '~/.bash_profile', '~/.bash_login',
+  '~/.bash_logout', '~/.zshenv', '~/.zshrc', '~/.zprofile', '~/.zlogin',
+  '/run/docker.sock', '/var/run/docker.sock', '/run/podman', '/run/containerd',
+  '/dev/uinput', '/dev/mem', '/dev/kmem', '/dev/port', '/dev/console',
+  '/dev/tty*', '/dev/vcs*')
 
 
 class SBError(Exception): pass
@@ -88,6 +106,46 @@ def close_except(*keep):
   for fd in sorted(keep) + [os.sysconf('SC_OPEN_MAX')]:
     os.closerange(last + 1, fd)
     last = fd
+
+
+def inside(path, root):
+  return path == root or path.startswith(root.rstrip('/') + '/')
+
+
+def read_grants(path):
+  '''A grants file's grants, each an action with GRANT_KEYS.'''
+  try:
+    with open(path) as f: grants = (yaml.safe_load(f) or {}).get('grants') or []
+  except FileNotFoundError: return []
+  except (OSError, yaml.YAMLError, AttributeError) as e:
+    raise SBError(f'Cannot read "{path}": {e}')
+
+  if not isinstance(grants, list) or not all(
+      isinstance(g, dict) and len(g.keys() - set(GRANT_KEYS)) == 1
+      for g in grants):
+    raise SBError(f'"{path}" requires "grants", a list of one action each '
+                  f'with {", ".join(GRANT_KEYS)}')
+  return grants
+
+
+def write_grants(path, grants):
+  os.makedirs(os.path.dirname(path), mode = 0o700, exist_ok = True)
+  with open(f'{path}.new', 'w') as f:
+    yaml.dump({'grants': grants}, f, Dumper = Dumper, sort_keys = False)
+  os.replace(f'{path}.new', path)
+
+
+def grant_action(grant):
+  name = next(key for key in grant if key not in GRANT_KEYS)
+  return name, grant[name]
+
+
+def grant_expires(grant):
+  '''A grant's expiry, None if never.'''
+  expires = grant.get('expires')
+  if expires is None or isinstance(expires, datetime.datetime): return expires
+  try: return datetime.datetime.fromisoformat(str(expires))
+  except ValueError: raise SBError(f'Invalid "expires": {expires}')
 
 
 def port_range(spec):
@@ -295,6 +353,7 @@ class SBX:
     self.listen_ports     = set()
     self.proxies          = set()
     self.ssh_keys         = set() # Fingerprints, see action_ssh_agent()
+    self.requests         = {} # Name -> limits, see action_request()
     self.limits           = {}
     self.cgroup           = None # The run's, see setup_cgroup()
     self.stopped          = None # Why sbx stopped the run, see stop()
@@ -802,6 +861,118 @@ class SBX:
         except (OSError, IndexError, ValueError) as e:
           raise SBError(f'Cannot read public key "{key}": {e}')
       self.ssh_keys.add(key)
+
+
+  def action_request(self, params):
+    '''What the sandbox may ask sbx-broker for, see check_grant().'''
+    if not isinstance(params, dict) or not params.keys() <= set(REQUESTS):
+      raise SBError(f'"request" requires a dict of {", ".join(REQUESTS)}')
+
+    for name, limits in params.items():
+      if not isinstance(limits, list): limits = [limits]
+      parse = {'allow-net': parse_allow_net, 'dev': os.path.expanduser,
+               'host-port': lambda l: port_range(parse_ports(l)),
+               'listen-port': lambda l: port_range(parse_ports(l))}.get(
+                 name, lambda l: os.path.realpath(os.path.expanduser(l)))
+      try:
+        self.requests.setdefault(name, set()).update(
+          parse(self.expand(limit)) for limit in limits)
+      except ValueError as e: raise SBError(f'"request": {e}')
+
+
+  def never_granted(self, path):
+    '''Whether path is, is in or contains anything in NEVER_GRANTED.'''
+    for entry in NEVER_GRANTED:
+      entry = os.path.realpath(self.expand_path(
+        entry.replace('$XDG_RUNTIME_DIR', self.runtime_dir)))
+      if '*' in entry:
+        if fnmatch.fnmatch(path, entry) or \
+           inside(os.path.dirname(entry), path): return True
+      elif inside(path, entry) or inside(entry, path): return True
+    return False
+
+
+  def check_grant(self, name, params):
+    '''A grant's action parameters, a bind's path resolved, if allowed by
+    "request" and not NEVER_GRANTED.'''
+    limits = lambda key: self.requests.get(key, set())
+
+    if name == 'bind':
+      if not isinstance(params, dict) or 'path' not in params or \
+         not params.keys() <= {'path', 'read-write', 'dev'}:
+        raise SBError('"bind" grants require {path, read-write, dev}')
+      dst  = self.expand_path(params['path'])
+      path = os.path.realpath(dst)
+      if self.never_granted(path): raise SBError(f'"{path}" is never granted')
+
+      if params.get('dev'):
+        try: device = stat.S_ISCHR(os.stat(path).st_mode)
+        except OSError: device = False
+        if not (device and any(fnmatch.fnmatch(path, pattern)
+                               for pattern in limits('dev'))):
+          raise SBError(f'"{path}" is not a device "request" allows')
+
+      else:
+        rw    = params.get('read-write')
+        roots = limits('bind-rw') | (set() if rw else limits('bind'))
+        if not any(inside(path, root) for root in roots):
+          raise SBError(f'"{path}" is not in a path "request" allows' +
+                        (' read-write' if rw else ''))
+
+      return {**params, 'path': path, 'dst': dst}
+
+    if name == 'allow-net':
+      try: net, port = parse_allow_net(self.expand(params))
+      except ValueError as e: raise SBError(f'"allow-net": {e}')
+      if not any(net.version == n.version and net.subnet_of(n) and
+                 p in (None, port) for n, p in limits(name)):
+        raise SBError(f'"{params}" is not in a network "request" allows')
+      return params
+
+    if name in ('host-port', 'listen-port'):
+      try: ports = port_range(parse_ports(self.expand(params)))
+      except ValueError as e: raise SBError(f'"{name}": {e}')
+      if not any(ports[0] in r and ports[-1] in r for r in limits(name)):
+        raise SBError(f'Port {params} is not one "request" allows')
+      return params
+
+    raise SBError(f'"{name}" cannot be granted')
+
+
+  def grants_file(self, name):
+    '''<sandbox>[/<container>]'s.'''
+    parts = name.split('/')
+    if 2 < len(parts) or any(not p or p.startswith('.') for p in parts):
+      raise SBError(f'Invalid sandbox or container "{name}"')
+    return self.expand_path(f'{GRANTS_ROOT}/{name}.yml')
+
+
+  @contextlib.contextmanager
+  def grants_lock(self):
+    '''Held while changing grants files.'''
+    root = self.expand_path(GRANTS_ROOT)
+    os.makedirs(root, mode = 0o700, exist_ok = True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+      fcntl.flock(fd, fcntl.LOCK_EX)
+      yield
+    finally: os.close(fd)
+
+
+  def apply_grants(self):
+    '''Those of the grants file, unless expired or no longer allowed.'''
+    path, now = self.grants_file(self.args.name), datetime.datetime.now()
+    for grant in read_grants(path):
+      expires = grant_expires(grant)
+      if expires and expires <= now: continue
+      name, params = grant_action(grant)
+      try: params = self.check_grant(name, params)
+      except SBError as e:
+        print(f'WARNING: Grant of "{name}" in "{path}" skipped: {e}',
+              file = sys.stderr)
+        continue
+      self.log(f'Granted {name}: {params}')
+      self.apply_action({name: params})
 
 
   def action_limits(self, params):
@@ -1767,6 +1938,7 @@ class SBX:
     # Apply rules
     for origin, rules in self.uses + self.local_uses:
       self.apply_rule(rules, origin)
+    self.apply_grants()
     self.cmd_args += self.late_args
     self.setup_seccomp()
     self.sync_r, self.sync_w = os.pipe() # See watch_sandbox()
@@ -1967,6 +2139,8 @@ class SBX:
     paths = [os.path.dirname(config)]
     home = self.expand_path(SANDBOX_HOME)
     if os.path.isdir(home): paths.append(home)
+    grants = self.grants_file(self.args.name)
+    paths += [p for p in (grants, grants[:-4]) if os.path.exists(p)]
 
     for path in paths: self.log(f'Preparing to delete "{path}"')
 
@@ -1974,7 +2148,9 @@ class SBX:
       response = input(f'Delete sandbox "{self.args.name}"? [Yes/No] ')
       if not response.lower() in ('yes', 'y'): return
 
-    for path in paths: shutil.rmtree(path)
+    for path in paths:
+      if os.path.isdir(path): shutil.rmtree(path)
+      else: os.remove(path)
 
 
   def update(self):
@@ -2052,6 +2228,54 @@ class SBX:
       if rc: sys.exit(rc)
 
 
+  def grant(self): getattr(self, f'grant_{self.args.grant_cmd}')()
+
+
+  def grant_list(self):
+    '''Grants of every sandbox and container, or of one sandbox.'''
+    root, target = self.expand_path(GRANTS_ROOT), self.args.target
+    rows, now = [('SANDBOX', 'N', 'EXPIRES', 'GRANT', 'REASON')], \
+                datetime.datetime.now()
+    for path in sorted(glob.glob(f'{root}/*.yml') +
+                       glob.glob(f'{root}/*/*.yml')):
+      name = os.path.relpath(path, root)[:-4]
+      if target and not inside(name, target): continue
+      for n, grant in enumerate(read_grants(path), 1):
+        expires = grant_expires(grant)
+        when = 'never' if expires is None else 'expired' if expires <= now \
+          else f'{expires:%Y-%m-%d %H:%M}'
+        action = yaml.safe_dump(dict([grant_action(grant)]), width = 1e9,
+                                default_flow_style = True).strip()[1:-1]
+        rows.append((name, str(n), when, action, grant.get('reason', '')))
+
+    widths = [max(len(row[i]) for row in rows) for i in range(4)]
+    for row in rows:
+      print(' '.join(f'{v:<{w}}' for v, w in zip(row, widths)), row[4])
+
+
+  def grant_revoke(self):
+    '''Effective at the sandbox's next start.'''
+    path, numbers = self.grants_file(self.args.target), set(self.args.numbers)
+    with self.grants_lock():
+      grants = read_grants(path)
+      bad = sorted(n for n in numbers if not 0 < n <= len(grants))
+      if bad: raise SBError(f'"{self.args.target}" has no grant {bad[0]}, see '
+                            '"sbx grant list"')
+      write_grants(path, [g for n, g in enumerate(grants, 1)
+                          if n not in numbers])
+
+
+  def grant_edit(self):
+    path, name = self.grants_file(self.args.target), self.args.target
+    if not os.path.exists(path):
+      sandbox = name.split('/')[0]
+      if not os.path.exists(self.expand_path(
+          SANDBOX_CONFIG.replace('$SANDBOX', sandbox))):
+        raise SBError(f'No sandbox "{sandbox}"')
+      with self.grants_lock(): write_grants(path, [])
+    self.run_editor(path)
+
+
   def rename(self):
     old, new = self.args.name, self.args.new_name
     if not new or '/' in new or new.startswith('.'):
@@ -2061,7 +2285,8 @@ class SBX:
       raise SBError(f'Sandbox "{old}" is running')
 
     moves = []
-    for path in (os.path.dirname(SANDBOX_CONFIG), SANDBOX_HOME):
+    for path in (os.path.dirname(SANDBOX_CONFIG), SANDBOX_HOME,
+                 f'{GRANTS_ROOT}/$SANDBOX.yml', f'{GRANTS_ROOT}/$SANDBOX'):
       src, dst = (self.expand_path(path.replace('$SANDBOX', name))
                   for name in (old, new))
       if os.path.exists(dst): raise SBError(f'"{dst}" already exists')
@@ -2140,14 +2365,17 @@ class SBX:
                   default_flow_style = False)
 
 
-  def edit(self):
+  def edit(self): self.run_editor(self.require_config())
+
+
+  def run_editor(self, path):
     if not 'EDITOR' in os.environ: editor = 'vi'
     else: editor = os.environ['EDITOR']
 
     if not shutil.which(editor):
       raise SBError('"EDITOR" environment variable set to invalid command')
 
-    cmd = [editor, self.require_config()]
+    cmd = [editor, path]
     os.execvp(cmd[0], cmd)
 
 
@@ -2321,6 +2549,21 @@ img_del.add_argument('names', nargs = '+', metavar = 'name',
                      help = 'name of the image')
 img_del.add_argument(
   '--force', '-f', action = 'store_true', help = 'delete without asking')
+
+grant_parser = subs.add_parser(
+  'grant', help = 'list, revoke or edit what sandboxes were granted on request')
+grant_subs   = grant_parser.add_subparsers(dest = 'grant_cmd', required = True,
+                                           metavar = '<subcommand>')
+target_help  = 'name of the sandbox, or <sandbox>/<container>'
+grant_list   = grant_subs.add_parser('list', help = 'list grants')
+grant_list.add_argument('target', nargs = '?', help = target_help +
+                        ', default all')
+grant_rev    = grant_subs.add_parser('revoke', help = 'revoke grants')
+grant_rev.add_argument('target', help = target_help)
+grant_rev.add_argument('numbers', nargs = '+', type = int, metavar = 'n',
+                       help = 'the grant\'s N in "sbx grant list"')
+grant_edit   = grant_subs.add_parser('edit', help = 'edit grants')
+grant_edit.add_argument('target', help = target_help)
 
 ren_parser = subs.add_parser('rename', help = 'rename an existing sandbox')
 ren_parser.add_argument('name', help = 'current name of the sandbox')

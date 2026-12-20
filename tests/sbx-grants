@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+'''Tests of grants: the grants file applied at start within the "request"
+limits, and sbx grant.'''
+
+import os, sys, json, subprocess, tempfile
+
+SBX  = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sbx')
+NAME = 'sbx-grants-test'
+
+tmp = tempfile.mkdtemp(prefix = 'sbx-grants-')
+os.environ['XDG_CONFIG_HOME'], os.environ['XDG_DATA_HOME'] = f'{tmp}/config', f'{tmp}/data'
+os.environ['HOME'] = tmp
+CONFIG = f'{tmp}/config/sbx/containers/{NAME}/config.yml'
+GRANTS = f'{tmp}/data/sbx/grants'
+for d in (os.path.dirname(CONFIG), f'{tmp}/allowed/rw', f'{tmp}/other', f'{tmp}/.ssh', GRANTS):
+  os.makedirs(d)
+for path in ('allowed/x', 'allowed/rw/x', 'other/x', '.ssh/x'):
+  with open(f'{tmp}/{path}', 'w') as f: f.write(f'{path}\n')
+os.symlink(f'{tmp}/other', f'{tmp}/allowed/link')
+
+fails = 0
+def check(name, ok, detail = ''):
+  global fails
+  fails += not ok
+  print(f'{"PASS" if ok else "FAIL"} {name}' + ('' if ok else f' {detail}'))
+
+def sbx(*args, env = {}):
+  return subprocess.run([SBX, *args], capture_output = True, text = True, timeout = 60, env = {**os.environ, **env})
+
+def config(script, **keys):
+  request = {'bind': ['~/allowed'], 'bind-rw': ['~/allowed/rw'], 'dev': ['/dev/net/*'],
+             'allow-net': ['10.0.0.0/8'], 'listen-port': ['3000-3999']}
+  with open(CONFIG, 'w') as f: # YAML
+    json.dump({'imports': ['global'], 'use': ['common', '_request'], 'command': ['bash', '-c', script],
+               'rules': {'_request': [{'request': request}]}, **keys}, f)
+
+def grants(name, *items):
+  path = f'{GRANTS}/{name}.yml'
+  os.makedirs(os.path.dirname(path), exist_ok = True)
+  with open(path, 'w') as f: json.dump({'grants': list(items)}, f) # YAML
+
+try:
+  config(f'cat {tmp}/allowed/x; touch {tmp}/allowed/w 2>/dev/null || echo ro; touch {tmp}/allowed/rw/w && echo rw; '
+         f'cat {tmp}/other/x {tmp}/.ssh/x 2>/dev/null || echo hidden; test -c /dev/net/tun && echo dev')
+  grants(NAME,
+         {'bind': {'path': '~/allowed'}, 'granted': '2026-12-20T10:00:00', 'reason': 'read it'},
+         {'bind': {'path': '~/allowed/rw', 'read-write': True}},
+         {'bind': {'path': '~/other'}},
+         {'bind': {'path': '~/allowed/link'}},
+         {'bind': {'path': '~/.ssh'}},
+         {'bind': {'path': '~'}},
+         {'bind': {'path': '~/allowed', 'read-write': True}},
+         {'bind': {'path': '~/allowed/x'}, 'expires': '2000-01-01T00:00:00'},
+         {'bind': {'path': '/dev/net/tun', 'dev': True}},
+         {'bind': {'path': '/dev/tty1', 'dev': True}},
+         {'allow-net': '10.1.2.3'},
+         {'allow-net': '192.168.1.1'},
+         {'listen-port': 3080},
+         {'listen-port': 8080},
+         {'env': {'X': 'y'}})
+  r = sbx('run', NAME)
+  out, err = r.stdout.splitlines(), r.stderr
+  check('a granted bind is read-only', out[:2] == [f'allowed/x', 'ro'], r)
+  check('a read-write grant is writable', 'rw' in out and os.path.exists(f'{tmp}/allowed/rw/w'), r)
+  check('grants outside "request" are skipped', 'hidden' in out and f'"{tmp}/other" is not in a path' in err, err)
+  check('symlinks are resolved before the check', err.count(f'"{tmp}/other" is not in a path') == 2, err)
+  check('never granted paths are skipped', f'"{tmp}/.ssh" is never granted' in err and
+        f'"{tmp}" is never granted' in err, err)
+  check('read-write needs bind-rw', f'"{tmp}/allowed" is not in a path "request" allows read-write' in err, err)
+  check('expired grants are skipped silently', err.count('WARNING') == 9, err)
+  if os.path.exists('/dev/net/tun'): check('a granted device', 'dev' in out, r)
+  check('devices outside "request" are skipped', '"/dev/tty1" is never granted' in err, err)
+  check('networks outside "request" are skipped', '"192.168.1.1" is not in a network' in err and '10.1.2.3' not in err, err)
+  check('ports outside "request" are skipped', 'Port 8080 is not' in err and 'Port 3080' not in err, err)
+  check('other actions cannot be granted', '"env" cannot be granted' in err, err)
+
+  r = sbx('grant', 'list')
+  lines = r.stdout.splitlines()
+  check('grant list', len(lines) == 16 and lines[0].split() == ['SANDBOX', 'N', 'EXPIRES', 'GRANT', 'REASON'] and
+        lines[1].split() == [NAME, '1', 'never', 'bind:', '{path:', '~/allowed}', 'read', 'it'] and
+        lines[8].split()[2] == 'expired', r.stdout)
+
+  r = sbx('grant', 'revoke', NAME, '1', '3')
+  r2 = sbx('grant', 'list', NAME)
+  check('grant revoke', r.returncode == 0 and len(r2.stdout.splitlines()) == 14 and
+        '~/allowed/rw' in r2.stdout.splitlines()[1], (r.stderr, r2.stdout))
+  r = sbx('grant', 'revoke', NAME, '20')
+  check('revoke of a missing grant', r.returncode == 1 and 'has no grant 20' in r.stderr, r.stderr)
+
+  grants(f'{NAME}2/web', {'listen-port': 3000})
+  r = sbx('grant', 'list', f'{NAME}2')
+  check('container grants', r.stdout.splitlines()[1].split()[:2] == [f'{NAME}2/web', '1'], r.stdout)
+  r = sbx('grant', 'edit', 'nosuch')
+  check('edit needs a sandbox', r.returncode == 1 and 'No sandbox "nosuch"' in r.stderr, r.stderr)
+  r = sbx('grant', 'revoke', '../x', '1')
+  check('invalid names refused', r.returncode == 1 and 'Invalid sandbox' in r.stderr, r.stderr)
+
+  sbx('rename', NAME, f'{NAME}3')
+  check('rename moves grants', os.path.exists(f'{GRANTS}/{NAME}3.yml') and not os.path.exists(f'{GRANTS}/{NAME}.yml'))
+  os.remove(f'{GRANTS}/{NAME}3.yml')
+  r = sbx('grant', 'edit', f'{NAME}3', env = {'EDITOR': 'true'})
+  check('edit creates the file', r.returncode == 0 and os.path.exists(f'{GRANTS}/{NAME}3.yml'), r.stderr)
+  sbx('delete', '-f', f'{NAME}3')
+  check('delete removes grants', not os.path.exists(f'{GRANTS}/{NAME}3.yml'))
+
+  with open(f'{GRANTS}/{NAME}2/web.yml', 'w') as f: f.write('grants: [{a: 1, b: 2}]')
+  r = sbx('grant', 'list')
+  check('an invalid grants file', r.returncode == 1 and 'a list of one action each' in r.stderr, r.stderr)
+
+finally:
+  subprocess.run(['rm', '-rf', tmp])
+
+sys.exit(1 if fails else 0)

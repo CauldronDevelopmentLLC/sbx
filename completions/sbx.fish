@@ -64,6 +64,7 @@ complete -x -c sbx -n __fish_use_subcommand -a run -d 'Run an existing sandbox'
 complete -x -c sbx -n __fish_use_subcommand -a show -d 'Print sandbox config and exit'
 complete -x -c sbx -n __fish_use_subcommand -a update -d 'Update the images a sandbox binds, e.g. its program'
 complete -x -c sbx -n __fish_use_subcommand -a image -d 'Manage images'
+complete -x -c sbx -n __fish_use_subcommand -a grant -d 'List, revoke or edit grants'
 complete -x -c sbx -n __fish_use_subcommand -a enter -d 'Enter a running sandbox'
 complete -x -c sbx -n __fish_use_subcommand -a template -d 'Create a template from an existing sandbox'
 
@@ -96,6 +97,12 @@ complete -x -c sbx -n '__fish_seen_subcommand_from image; and test (__fish_sbx_n
 complete -x -c sbx -n '__fish_seen_subcommand_from image; and test (__fish_sbx_nargs) = 0' -a delete -d 'Delete installed images'
 complete -x -c sbx -n '__fish_seen_subcommand_from image; and __fish_seen_subcommand_from update delete; and test (__fish_sbx_nargs) -ge 1' -a '(sbx image list 2>/dev/null | tail -n +2 | string replace -r " .*" "")' -d Image
 complete -f -c sbx -n '__fish_seen_subcommand_from image; and __fish_seen_subcommand_from delete' -s f -l force -d 'Delete without asking'
+
+# 'grant': its subcommand, then a sandbox
+complete -x -c sbx -n '__fish_seen_subcommand_from grant; and test (__fish_sbx_nargs) = 0' -a list -d 'List grants'
+complete -x -c sbx -n '__fish_seen_subcommand_from grant; and test (__fish_sbx_nargs) = 0' -a revoke -d 'Revoke grants'
+complete -x -c sbx -n '__fish_seen_subcommand_from grant; and test (__fish_sbx_nargs) = 0' -a edit -d 'Edit grants'
+complete -x -c sbx -n '__fish_seen_subcommand_from grant; and test (__fish_sbx_nargs) = 1' -a '(__fish_sbx_sandboxes)' -d Sandbox
 
 # 'enter': a running sandbox or PID, then the command and its arguments
 complete -x -c sbx -n '__fish_seen_subcommand_from enter; and test (__fish_sbx_nargs) = 0' -a '(__fish_sbx_running)'
