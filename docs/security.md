@@ -200,15 +200,25 @@ X11 applications under Xwayland share one X server, see *X11*.
 
 ## SSH agent
 
-The ``ssh`` rule gives a sandbox the host's ssh-agent through
-``sbx-ssh-agent``, which lets it list keys and sign, but not add, remove or
-lock keys.  Each signature needs approval in a dialog on the host, which names
-the sandbox, the key and, if known, the server:
+The ``ssh-agent`` action offers a sandbox the keys it lists from the host's
+ssh-agent, through ``sbx-ssh-agent``.  The sandbox may list and sign with
+those, but not add, remove or lock keys.  It never sees other keys and their
+sign requests are refused without asking.
+
+```yaml
+use: [_ssh]
+rules:
+  _ssh:
+    - ssh-agent: [~/.ssh/github.pub]
+```
+
+Each signature needs approval in a dialog on the host, which names the
+sandbox, the key and, if known, the server:
 
 - *Deny* or *Allow once* - This request.  *Deny* also refuses requests waiting
   for the dialog.
-- *Deny for N min* or *Allow all for N min* - Every key and server, without
-  asking, until the time is up.  N defaults to the last one chosen.
+- *Deny for N min* or *Allow all for N min* - Every key on offer and server,
+  without asking, until the time is up.  N defaults to the last one chosen.
 
 One dialog is shown at a time and stays until answered, so ssh waits for it.
 The server is named only if the host's agent verified the session it is for

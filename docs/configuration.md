@@ -369,11 +369,13 @@ to ``<url>`` or, with ``true``, copy those, ``all_proxy`` and ``no_proxy`` from
 sbx's environment.  Connections to the proxies are allowed, see
 [Network](security.md#network).
 
-### ``ssh-agent: <bool>``
-Give the sandbox the host's ssh-agent, at ``$XDG_RUNTIME_DIR/ssh-agent``,
-through ``sbx-ssh-agent``, see [SSH agent](security.md#ssh-agent).  Skipped
-with a warning without ``SSH_AUTH_SOCK``.  Without a display, signing is
-refused, with a warning.
+### ``ssh-agent: <key> | [<key>...]``
+Offer these keys of the host's ssh-agent to the sandbox, at
+``$XDG_RUNTIME_DIR/ssh-agent``, through ``sbx-ssh-agent``, see [SSH
+agent](security.md#ssh-agent).  A key is a host path to its public key, e.g.
+``~/.ssh/github.pub``, or its fingerprint, e.g. ``SHA256:…`` from ``ssh-add
+-l``.  Rules add to the keys.  Skipped with a warning without
+``SSH_AUTH_SOCK``.  Without a display, signing is refused, with a warning.
 
 ### ``symlink: [<target>, <path>]``
 Create a symlink, e.g. ``symlink: [usr/bin, /bin]``.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-'''Tests of sbx's "ssh" rule: the host's ssh-agent through sbx-ssh-agent.
-The approval dialog is not tested.'''
+'''Tests of sbx's "ssh-agent" action: the keys it lists from the host's
+ssh-agent, through sbx-ssh-agent.  The approval dialog is not tested.'''
 
 import os, sys, json, time, shutil, subprocess, tempfile
 
@@ -18,9 +18,12 @@ def check(name, ok, detail = ''):
   fails += not ok
   print(f'{"PASS" if ok else "FAIL"} {name}' + ('' if ok else f' {detail}'))
 
-def run(script, **env):
+def run(script, keys = None, **env):
+  # The offered keys, by public key file and by fingerprint, and the public key of one not offered
+  keys = keys or [f'{tmp}/key.pub', fingerprint('byfp')]
+  rules = {'_ssh': [{'ssh-agent': keys}, {'file': {'path': '/tmp/other.pub', 'data': open(f'{tmp}/other.pub').read()}}]}
   with open(CONFIG, 'w') as f: # YAML
-    json.dump({'imports': ['global'], 'use': ['common', 'ssh'], 'command': ['bash', '-c', script]}, f)
+    json.dump({'imports': ['global'], 'use': ['common', '_ssh'], 'command': ['bash', '-c', script], 'rules': rules}, f)
   return subprocess.run([SBX, 'run', NAME], capture_output = True, text = True, timeout = 60,
                         env = {**os.environ, **env})
 
@@ -33,21 +36,36 @@ try:
 
   agent = os.environ['SSH_AUTH_SOCK'] = f'{tmp}/agent'
   procs.append(subprocess.Popen(['ssh-agent', '-D', '-a', agent], stdout = subprocess.DEVNULL, stderr = subprocess.DEVNULL))
-  subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'sbx-test', '-f', f'{tmp}/key'], check = True)
+  for name in ('key', 'byfp', 'other'):
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', name, '-f', f'{tmp}/{name}'], check = True)
+  def fingerprint(name):
+    return subprocess.run(['ssh-keygen', '-l', '-f', f'{tmp}/{name}.pub'], capture_output = True, text = True).stdout.split()[1]
   for _ in range(100):
     if subprocess.run(['ssh-add', '-q', f'{tmp}/key'], capture_output = True).returncode == 0: break
     time.sleep(0.05)
+  subprocess.run(['ssh-add', '-q', f'{tmp}/byfp', f'{tmp}/other'], check = True)
 
   # printenv as sbx expands $VAR in commands
   r = run('echo "sock $(printenv SSH_AUTH_SOCK)"; ssh-add -l; ssh-add -D; echo "remove $?"; '
           'ssh-keygen -q -t ed25519 -N "" -C other -f /tmp/k; ssh-add /tmp/k; echo "add $?"')
   runtime = os.environ.get('XDG_RUNTIME_DIR', f'/run/sbx/{os.getuid()}')
   check('socket and SSH_AUTH_SOCK', f'sock {runtime}/ssh-agent\n' in r.stdout, (r.stdout, r.stderr))
-  check('lists the host\'s keys', 'sbx-test' in r.stdout, r.stdout)
+  check('lists only the keys on offer', 'key (ED25519)' in r.stdout and 'byfp (ED25519)' in r.stdout and
+        'other' not in r.stdout, r.stdout)
   check('cannot remove keys', 'remove 1' in r.stdout, r.stdout)
   check('cannot add keys', 'add 1' in r.stdout, r.stdout)
   keys = subprocess.run(['ssh-add', '-l'], capture_output = True, text = True).stdout
-  check('host agent unchanged', keys.count('\n') == 1 and 'sbx-test' in keys, keys)
+  check('host agent unchanged', keys.count('\n') == 3, keys)
+
+  # In a dialog it would time out
+  r = run('echo hi > /tmp/m; timeout 10 ssh-keygen -Y sign -f /tmp/other.pub -n test /tmp/m; echo "sign $?"')
+  check('a key not on offer is refused without asking', 'sign 255' in r.stdout, (r.stdout, r.stderr))
+  r = run('ssh-add -L | grep " key$" > /tmp/k.pub; echo hi > /tmp/m; timeout 2 ssh-keygen -Y sign -f /tmp/k.pub -n test /tmp/m; '
+          'echo "sign $?"')
+  check('a key on offer waits for the dialog', 'sign 124' in r.stdout, (r.stdout, r.stderr))
+
+  r = run('true', [f'{tmp}/missing.pub'])
+  check('a missing public key is an error', r.returncode == 1 and 'Cannot read public key' in r.stderr, r.stderr)
 
   def helper(): return subprocess.run(['pgrep', '-f', f'sbx-ssh-agent {NAME} '], capture_output = True).stdout
   for _ in range(100):

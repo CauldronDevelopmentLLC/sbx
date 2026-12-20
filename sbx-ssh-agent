@@ -3,7 +3,8 @@
 ssh-agent proxy for an sbx sandbox.
 
 Sandboxed clients connect here rather than to the host's agent.  They may list
-keys and sign, but not add, remove or lock keys or use other extensions.
+and sign with the keys given, by fingerprint, but not add, remove or lock keys
+or use other extensions.  Other keys are neither listed nor used.
 
 Signing needs the approver's consent, asked in a dialog on the host: deny,
 allow once, or allow or deny all for some minutes, which covers every key and
@@ -92,11 +93,14 @@ def recv_msg(sock):
 
 
 def send_msg(sock, msg): sock.sendall(struct.pack('>I', len(msg)) + msg)
+def string(data): return struct.pack('>I', len(data)) + data
 
 
 class Proxy:
-  def __init__(self, name, agent, display, verbose):
+  def __init__(self, name, agent, keys, display, verbose):
     self.name, self.agent, self.verbose = name, agent, verbose
+    self.keys        = keys # Fingerprints on offer
+    self.missing     = set(keys) # Not yet seen in the host agent
     self.display     = display # Without, signing is refused
     self.comments    = {} # Key blob -> comment
     self.lock        = threading.Lock() # One dialog at a time
@@ -119,18 +123,16 @@ class Proxy:
 
           if kind == REQUEST_IDENTITIES:
             reply = self.call(agent, msg)
-            if reply[0] == IDENTITIES_ANSWER:
-              r = Reader(reply)
-              for _ in range(r.uint32()):
-                key = r.string()
-                self.comments[key] = r.string().decode(errors = 'replace')
+            if reply[0] == IDENTITIES_ANSWER: reply = self.offered(reply)
 
           elif kind == SIGN_REQUEST:
             r = Reader(msg)
             key, data = r.string(), r.string()
             # Userauth data starts with the session ID
             bound = session is not None and Reader(data, 0).string() == session
-            if self.approve(key, host if bound else None):
+            if fingerprint(key) not in self.keys:
+              print(f'Refused {fingerprint(key)}, not on offer', flush = True)
+            elif self.approve(key, host if bound else None):
               reply = self.call(agent, msg)
 
           elif kind == EXTENSION and Reader(msg).string() == SESSION_BIND:
@@ -146,6 +148,24 @@ class Proxy:
 
       except (OSError, EOFError, ValueError, struct.error) as e:
         self.log(f'Client: {e}')
+
+
+  def offered(self, reply):
+    '''The host agent's answer with only the keys on offer.'''
+    r, keys = Reader(reply), []
+    for _ in range(r.uint32()):
+      key, comment = r.string(), r.string()
+      if fingerprint(key) not in self.keys: continue
+      self.comments[key] = comment.decode(errors = 'replace')
+      self.missing.discard(fingerprint(key))
+      keys.append(string(key) + string(comment))
+
+    for key in sorted(self.missing):
+      print(f'Key {key} is not in the host agent', flush = True)
+    self.missing.clear() # Reported once
+
+    return bytes([IDENTITIES_ANSWER]) + struct.pack('>I', len(keys)) + \
+      b''.join(keys)
 
 
   def call(self, agent, msg):
@@ -243,10 +263,13 @@ def main():
                       help = 'fd to write to when ready')
   parser.add_argument('--exit-fd', type = int, required = True,
                       help = 'exit on EOF')
+  parser.add_argument('--key', action = 'append', default = [],
+                      help = 'fingerprint of a key on offer')
   parser.add_argument('--verbose', action = 'store_true')
   args = parser.parse_args()
 
-  proxy = Proxy(args.name, args.agent, Gtk.init_check()[0], args.verbose)
+  proxy = Proxy(args.name, args.agent, set(args.key), Gtk.init_check()[0],
+                args.verbose)
 
   server = socket.socket(socket.AF_UNIX)
   os.umask(0o077)
