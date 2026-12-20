@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+'''Tests of sbx-probe: it runs on the host, and in a sandbox tells the sandbox's
+own files from the host's.'''
+
+import os, sys, json, base64, struct, shutil, subprocess, tempfile
+
+DIR   = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+SBX   = os.path.join(DIR, 'sbx')
+PROBE = os.path.realpath(os.path.join(DIR, 'sbx-probe'))
+NAME  = 'sbx-probe-test'
+KEY   = ('-----BEGIN OPENSSH PRIVATE KEY-----\n' + base64.b64encode(
+  b'openssh-key-v1\0' + struct.pack('>I', 4) + b'none').decode() +
+  '\n-----END OPENSSH PRIVATE KEY-----\n')
+
+tmp = tempfile.mkdtemp(prefix = 'sbx-probe-')
+os.environ['XDG_CONFIG_HOME'] = f'{tmp}/config'
+os.environ['XDG_DATA_HOME']   = f'{tmp}/data'
+CONFIG = f'{tmp}/config/sbx/containers/{NAME}/config.yml'
+os.makedirs(os.path.dirname(CONFIG))
+os.makedirs(f'{tmp}/ssh')
+with open(f'{tmp}/ssh/id_test', 'w') as f: f.write(KEY)
+
+fails = 0
+def check(name, ok, detail = ''):
+  global fails
+  fails += not ok
+  print(f'{"PASS" if ok else "FAIL"} {name}' + ('' if ok else f' {detail}'))
+
+
+def verdicts(cmd, **kwargs):
+  r = subprocess.run(cmd, capture_output = True, text = True, timeout = 60,
+                     **kwargs)
+  try: report = json.loads(r.stdout)
+  except ValueError: return {}, r.stderr
+  return {f['name']: f['verdict'] for f in report['findings']}, report
+
+
+def sandbox(rules):
+  with open(CONFIG, 'w') as f: # YAML
+    json.dump({'imports': ['global'], 'use': ['common', 'private-home', '_t'],
+               'command': ['python3', PROBE, '--json'],
+               'rules': {'_t': [{'bind': os.path.dirname(PROBE)}] + rules}}, f)
+  return verdicts([SBX, 'run', NAME], env = {**os.environ, 'HOME': tmp})
+
+
+try:
+  v, report = verdicts([PROBE, '--json'])
+  check('runs on the host', 'Home' not in v and 'Kernel interfaces' in v,
+        report)
+
+  v, report = sandbox([{'file': {'path': '~/.ssh/id_test', 'data': KEY}}])
+  expect = {'Home': 'own', 'SSH private keys': 'own',
+            'Shell startup files': 'own', 'Terminal injection': 'safe',
+            'Abstract sockets': 'safe', 'Kernel interfaces': 'safe'}
+  check("in a sandbox, its private home is its own",
+        all(v.get(k) == e for k, e in expect.items()), (v, report))
+
+  v, report = sandbox([{'bind': {'path': f'{tmp}/ssh', 'dst': '~/.ssh'}}])
+  check("a host directory bound in is the host's",
+        v.get('SSH private keys') == 'exposed' and
+        v.get('Host directories') == 'exposed', (v, report))
+
+finally: shutil.rmtree(tmp, ignore_errors = True)
+
+sys.exit(1 if fails else 0)

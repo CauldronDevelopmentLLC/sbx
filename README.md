@@ -82,7 +82,8 @@ From source, on Debian, or the equivalent packages on other distributions:
     sudo make install
 
 ``util-linux`` 2.39 or later is needed.  ``make install`` installs ``sbx``,
-``sbx-portal``, ``sbx-x11`` and ``sbx-broker`` in ``/usr/local/bin``,
+``sbx-portal``, ``sbx-x11``, ``sbx-broker`` and ``sbx-probe`` in
+``/usr/local/bin``,
 templates, including the default rules in ``global``, and images in
 ``/usr/local/lib/sbx`` and bash and fish completions, or under ``$PREFIX``,
 and a ``tmpfiles.d`` entry for ``/run/sbx``, where users without
@@ -128,6 +129,10 @@ Their update-hooks run in a sandbox, see
 ``sbx grant list``, ``sbx grant revoke <name> <n>...`` and ``sbx grant edit
 <name>`` show and change the access granted to sandboxes beyond their config,
 see [Grants](https://cauldrondevelopmentllc.github.io/sbx/guides/grants.html).
+
+``sbx-probe`` shows what a malicious program could reach or do where it runs.
+Compare the host with a sandbox, e.g. ``sbx run -C python3 <name> - <
+"$(command -v sbx-probe)"``, see [See what a program can reach](https://cauldrondevelopmentllc.github.io/sbx/guides/probe.html).
 
 ``sbx rename <old> <new>`` renames a sandbox's config and home.  Files shared
 with it through the file dialog are not carried over.

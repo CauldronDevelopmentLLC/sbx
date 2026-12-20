@@ -4,7 +4,7 @@ LIB      := $(DESTDIR)$(PREFIX)/lib/sbx
 BASH     := $(DESTDIR)$(PREFIX)/share/bash-completion/completions
 FISH     := $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d
 TMPFILES := $(DESTDIR)$(PREFIX)/lib/tmpfiles.d
-PROGRAMS := sbx sbx-portal sbx-x11 sbx-broker
+PROGRAMS := sbx sbx-portal sbx-x11 sbx-broker sbx-probe
 SPHINX   ?= sphinx-build # pip install -r docs/requirements.txt
 VERSION  := $(shell sed -n "s/^VERSION = '\(.*\)'.*/\1/p" sbx)
 DEB      := sbx_$(VERSION)_all.deb
@@ -37,6 +37,7 @@ check:
 	tests/sbx-ssh
 	tests/sbx-paths
 	tests/sbx-grants
+	tests/sbx-probe
 
 docs:
 	$(SPHINX) -W --keep-going -n -b html docs docs/_build/html

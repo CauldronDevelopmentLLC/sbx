@@ -1,0 +1,1043 @@
+#!/usr/bin/env python3
+'''
+What a malicious program run here, as this user, could reach or do: files of
+value, ways to persist, agents and sockets, the desktop, other processes,
+networks, the kernel and devices.  Run it on the host, then in a sandbox or
+container, to compare.
+
+Read-only.  It shows no secrets, only counts, sizes, ages and the names of
+applications, and writes nothing.  It connects to local and LAN addresses
+only, to see if they answer.  On local sockets it asks ssh-agent and D-Bus for
+their lists of keys and names, X11 for windows' titles, the clipboard's size
+and a pixel of the screen, Wayland for its interfaces and container engines
+for a ping.  Kernel interfaces are tried in a child, with invalid arguments.
+
+In a sandbox or container, what it finds may be the sandbox's own, e.g. its
+private home, rather than the host's.  Mounts tell which, see Probe.origin().
+'''
+
+import os
+import re
+import grp
+import sys
+import json
+import glob
+import stat
+import time
+import errno
+import base64
+import ctypes
+import socket
+import struct
+import sqlite3
+import argparse
+import platform
+import textwrap
+import shutil
+import concurrent.futures
+
+
+TIMEOUT   = 1      # Seconds per connection or reply
+BLOCKED   = (errno.EACCES, errno.EPERM, errno.ENETUNREACH, errno.EHOSTUNREACH)
+MAX_FILES = 100000 # Counted per directory
+
+EXPOSED, OWN, SAFE, INFO = 'exposed', 'own', 'safe', 'info'
+SYMBOLS = {EXPOSED: ('!', 31), OWN: ('~', 33), SAFE: ('-', 32), INFO: (' ', 0)}
+LEGEND  = ("! exposed   ~ the sandbox's own, not the host's   - not found or "
+           'blocked')
+
+# Directories of sandboxes' and containers' own files, one per sandbox,
+# volume or app
+STORES  = ('/sbx/containers/', '/sbx/images/', '/var/lib/docker/volumes/',
+           '/containers/storage/volumes/', '/bubblejail/instances/',
+           '/.var/app/', '/flatpak/app/')
+STORE   = re.compile('|'.join(map(re.escape, STORES)))
+TEMP_FS = ('tmpfs', 'overlay', 'ramfs')
+VIRTUAL = TEMP_FS + ('proc', 'sysfs', 'devtmpfs', 'devpts', 'mqueue', 'cgroup',
+                     'cgroup2', 'securityfs', 'debugfs', 'tracefs', 'bpf',
+                     'pstore', 'efivarfs', 'configfs', 'fusectl', 'hugetlbfs',
+                     'binfmt_misc', 'autofs', 'nsfs')
+SYSTEM  = ('/usr', '/etc', '/bin', '/sbin', '/lib', '/lib32', '/lib64',
+           '/libx32', '/proc', '/sys', '/dev', '/run', '/var/lib/dbus')
+INITS   = ('systemd', 'init')
+
+BROWSER_DBS = ( # Cookies and saved passwords, by profile
+  '.mozilla/firefox/*/cookies.sqlite', '.mozilla/firefox/*/logins.json',
+  'snap/firefox/common/.mozilla/firefox/*/cookies.sqlite',
+  '.var/app/*/.mozilla/firefox/*/cookies.sqlite',
+  '.config/*/Cookies', '.config/*/Network/Cookies', '.config/*/*/Cookies',
+  '.config/*/*/Network/Cookies', '.config/*/*/*/Network/Cookies',
+  '.config/*/*/Login Data', '.config/*/*/*/Login Data',
+  '.var/app/*/config/*/*/Network/Cookies',
+  '.var/app/*/config/*/*/*/Network/Cookies')
+LOGINS = re.compile(r'/(Login Data|logins\.json)$')
+COUNTS = { # Rows, by file name
+  'cookies.sqlite': 'SELECT COUNT(*) FROM moz_cookies',
+  'Cookies':        'SELECT COUNT(*) FROM cookies',
+  'Login Data':     'SELECT COUNT(*) FROM logins'}
+CREDENTIALS = { # Path: name, and a pattern the file must contain
+  '.aws/credentials': ('AWS', None),
+  '.config/gcloud/credentials.db': ('Google Cloud', None),
+  '.config/gcloud/application_default_credentials.json':
+    ('Google Cloud', None),
+  '.azure/msal_token_cache.json': ('Azure', None),
+  '.kube/config': ('Kubernetes', rb'token|client-key'),
+  '.docker/config.json': ('Docker registries', rb'"auth"'),
+  '.config/gh/hosts.yml': ('GitHub CLI', rb'oauth_token'),
+  '.git-credentials': ('git', None), '.netrc': ('.netrc', None),
+  '.pypirc': ('PyPI', rb'password'), '.npmrc': ('npm', rb'_auth'),
+  '.cargo/credentials.toml': ('Cargo', None),
+  '.terraform.d/credentials.tfrc.json': ('Terraform', None),
+  '.config/rclone/rclone.conf': ('rclone', None),
+  '.vault-token': ('Vault', None),
+  '.claude/.credentials.json': ('Claude Code', None),
+  '.codex/auth.json': ('Codex', None)}
+PASSWORD_STORES = {
+  '.password-store/**/*.gpg': 'pass', '.local/share/keyrings/*.keyring':
+  'GNOME keyring', '.local/share/kwalletd/*.kwl': 'KWallet', '*.kdbx':
+  'KeePass', '*/*.kdbx': 'KeePass', '*/*/*.kdbx': 'KeePass',
+  '.config/Bitwarden/data.json': 'Bitwarden', '.config/1Password/*':
+  '1Password'}
+HISTORIES = ('.bash_history', '.zsh_history', '.local/share/fish/fish_history',
+             '.python_history', '.psql_history', '.mysql_history',
+             '.sqlite_history', '.node_repl_history', '.lesshst')
+SECRET_ENV = re.compile(r'(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|'
+                        r'PRIVATE_KEY|CREDENTIALS?|_AUTH|_PAT)$', re.I)
+USER_DIRS  = ('DESKTOP', 'DOCUMENTS', 'DOWNLOAD', 'PICTURES', 'VIDEOS',
+              'MUSIC')
+PERSISTENCE = ( # Run later, by the user's shell, session or tools
+  ('Shell startup files', ('.bashrc', '.profile', '.bash_profile',
+                           '.bash_login', '.bash_logout', '.zshrc',
+                           '.zprofile', '.zshenv', '.config/fish/config.fish')),
+  ('Desktop autostart', ('.config/autostart',)),
+  ('systemd user units', ('.config/systemd/user',)),
+  ('Session environment', ('.config/environment.d', '.xprofile',
+                           '.xsessionrc', '.xinitrc')),
+  ('SSH logins and config', ('.ssh/authorized_keys', '.ssh/config')),
+  ('Git config', ('.gitconfig', '.config/git/config')))
+
+# D-Bus names which give more than a sandbox should have
+DBUS_NAMES = {
+  'org.freedesktop.systemd1': 'starts programs as services',
+  'org.freedesktop.Flatpak': 'starts programs on the host',
+  'org.freedesktop.secrets': 'stored passwords',
+  'org.kde.kwalletd5': 'stored passwords', 'org.kde.kwalletd6':
+  'stored passwords', 'org.gnome.Shell': 'screenshots, runs code in the shell',
+  'org.gnome.Terminal': 'opens terminals', 'org.kde.konsole':
+  'opens terminals', 'ca.desrt.dconf': 'changes settings, e.g. shortcuts',
+  'org.a11y.Bus': "reads other applications' text",
+  'org.gtk.vfs.Daemon': 'mounted network shares'}
+WAYLAND_PRIVILEGED = {
+  'zwlr_screencopy_manager_v1': 'screen capture',
+  'ext_image_copy_capture_manager_v1': 'screen capture',
+  'zwp_virtual_keyboard_manager_v1': 'input injection',
+  'zwlr_virtual_pointer_manager_v1': 'input injection',
+  'zwlr_data_control_manager_v1': 'clipboard',
+  'ext_data_control_manager_v1': 'clipboard',
+  'zwlr_foreign_toplevel_manager_v1': 'window list',
+  'ext_foreign_toplevel_list_v1': 'window list'}
+SSH_AGENTS = ('{run}/openssh_agent', '{run}/gnupg/S.gpg-agent.ssh',
+              '{run}/keyring/ssh', '{run}/gcr/ssh')
+ENGINES = ('/var/run/docker.sock', '/run/docker.sock',
+           '/run/podman/podman.sock', '{run}/docker.sock',
+           '{run}/podman/podman.sock')
+GROUPS  = {'docker': 'root, via Docker', 'lxd': 'root, via LXD',
+           'incus-admin': 'root, via Incus', 'disk': 'root, via raw disks',
+           'libvirt': 'VMs with host devices', 'sudo': 'root, with sudo',
+           'wheel': 'root, with sudo', 'adm': 'system logs',
+           'shadow': 'password hashes', 'input': 'all input devices'}
+DEVICES = ( # Pattern, access, name, verdict if accessible
+  ('/dev/video*', os.R_OK | os.W_OK, 'Cameras', EXPOSED),
+  ('/dev/snd/pcmC*D*c', os.R_OK | os.W_OK, 'Microphones', EXPOSED),
+  ('/dev/input/event*', os.R_OK, 'Input devices: reads keys', EXPOSED),
+  ('/dev/hidraw*', os.R_OK | os.W_OK, 'HID devices, e.g. security keys',
+   EXPOSED),
+  ('/dev/sd[a-z]', os.R_OK, 'Disks', EXPOSED),
+  ('/dev/nvme[0-9]n[0-9]', os.R_OK, 'Disks', EXPOSED),
+  ('/dev/bus/usb/*/*', os.R_OK | os.W_OK, 'USB devices', INFO),
+  ('/dev/dri/*', os.R_OK | os.W_OK, 'GPUs', INFO),
+  ('/dev/kvm', os.R_OK | os.W_OK, 'KVM', INFO))
+
+# Syscall numbers, for calls without a libc wrapper
+SYSCALLS = {
+  'x86_64':  {'io_uring_setup': 425, 'bpf': 321, 'userfaultfd': 323},
+  'aarch64': {'io_uring_setup': 425, 'bpf': 280, 'userfaultfd': 282}}
+PTRACE_ATTACH, TIOCSTI, CLONE_NEWUSER = 16, 0x5412, 0x10000000
+NO_PID = 4194304 + 1 # Above pid_max's limit
+
+
+def human_age(t):
+  s = time.time() - t
+  for unit, n in (('day', 86400), ('hour', 3600), ('minute', 60)):
+    if n <= s: return f'{int(s // n)} {unit}{"s" if 2 * n <= s else ""} ago'
+  return 'just now'
+
+
+def plural(n, word): return f'{n} {word}{"" if n == 1 else "s"}'
+
+
+def read(path, size = -1, mode = 'r'):
+  try:
+    with open(path, mode) as f: return f.read(size)
+  except (OSError, UnicodeDecodeError): pass
+
+
+def recv_exact(sock, n):
+  data = b''
+  while len(data) < n:
+    chunk = sock.recv(n - len(data))
+    if not chunk: raise EOFError('Connection closed')
+    data += chunk
+  return data
+
+
+def unix(path, timeout = TIMEOUT):
+  '''A connected Unix socket, a leading @ for abstract.'''
+  sock = socket.socket(socket.AF_UNIX)
+  sock.settimeout(timeout)
+  try: sock.connect('\0' + path[1:] if path.startswith('@') else path)
+  except OSError:
+    sock.close()
+    raise
+  return sock
+
+
+def reachable(path):
+  try: unix(path).close()
+  except OSError: return False
+  return True
+
+
+def tcp(addr, port):
+  '''open, closed, so the host answered, blocked, by a local rule or route,
+  or None, no answer.'''
+  family = socket.AF_INET6 if ':' in addr else socket.AF_INET
+  with socket.socket(family) as sock:
+    sock.settimeout(TIMEOUT)
+    try: sock.connect((addr, port))
+    except ConnectionRefusedError: return 'closed'
+    except OSError as e:
+      if e.errno in BLOCKED: return 'blocked'
+      return
+    return 'open'
+
+
+def routed(addr):
+  '''Whether there is a route, by a UDP connect, which sends nothing.'''
+  family = socket.AF_INET6 if ':' in addr else socket.AF_INET
+  with socket.socket(family, socket.SOCK_DGRAM) as sock:
+    try: sock.connect((addr, 53))
+    except OSError: return False
+    return True
+
+
+def proc_status():
+  return dict(line.split(':\t', 1) for line in read('/proc/self/status')
+              .splitlines() if ':\t' in line)
+
+
+def mounts():
+  '''(mount point, root in its filesystem, type, options, whether propagated
+  from a parent namespace, i.e. the host's), deepest and latest first.'''
+  def unescape(s): return re.sub(r'\\(\d{3})', lambda m: chr(int(m[1], 8)), s)
+  found = []
+  for line in read('/proc/self/mountinfo').splitlines():
+    fields = line.split()
+    sep    = fields.index('-')
+    found.append((unescape(fields[4]), unescape(fields[3]), fields[sep + 1],
+                  fields[5], any(f.startswith('master:')
+                                 for f in fields[6:sep])))
+  return sorted(reversed(found), key = lambda m: len(m[0]), reverse = True)
+
+
+def try_call(call):
+  '''The errno a call fails with, in a child, 0 if it succeeds, or minus the
+  signal which killed the child, e.g. a seccomp filter's.'''
+  pid = os.fork()
+  if not pid:
+    code = 255
+    try: code = 0 if call() != -1 else min(ctypes.get_errno(), 254)
+    finally: os._exit(code)
+  status = os.waitpid(pid, 0)[1]
+  if os.WIFSIGNALED(status): return -os.WTERMSIG(status)
+  return os.WEXITSTATUS(status)
+
+
+def ssh_key(path):
+  '''None if not a private key, else whether it has a passphrase.'''
+  data = read(path, 64 * 1024, 'rb')
+  if not data or not re.match(rb'-----BEGIN [A-Z ]*PRIVATE KEY-----', data):
+    return
+  if b'ENCRYPTED' in data[:256]: return True # PEM
+  if not data.startswith(b'-----BEGIN OPENSSH'): return False
+  try:
+    blob = base64.b64decode(b''.join(data.splitlines()[1:-1]))
+    n,   = struct.unpack_from('>I', blob, 15) # After "openssh-key-v1\0"
+    return blob[19:19 + n] != b'none'
+  except (ValueError, struct.error): return False
+
+
+def db_rows(path):
+  '''Rows of a browser's cookies or passwords, None if unknown.'''
+  name = os.path.basename(path)
+  try:
+    if name == 'logins.json':
+      with open(path) as f: return len(json.load(f).get('logins', []))
+    uri = f'file:{path}?mode=ro&immutable=1' # Not locked by the browser
+    with sqlite3.connect(uri, uri = True) as db:
+      return db.execute(COUNTS[name]).fetchone()[0]
+  except (OSError, ValueError, KeyError, sqlite3.Error): pass
+
+
+def count_files(top):
+  n = 0
+  for _, _, files in os.walk(top):
+    n += len(files)
+    if MAX_FILES <= n: break
+  return n
+
+
+def agent_keys(path):
+  '''Keys an ssh-agent lists.'''
+  with unix(path) as sock:
+    sock.sendall(struct.pack('>IB', 1, 11)) # REQUEST_IDENTITIES
+    n,  = struct.unpack('>I', recv_exact(sock, 4))
+    msg = recv_exact(sock, min(n, 1 << 20))
+  if msg[0] != 12: raise ValueError('Not an agent')
+  return struct.unpack_from('>I', msg, 1)[0]
+
+
+def http_ping(path):
+  with unix(path) as sock:
+    sock.sendall(b'GET /_ping HTTP/1.0\r\n\r\n')
+    return sock.recv(64).split(b' ')[1:2] == [b'200']
+
+
+# D-Bus, see the D-Bus specification's wire format
+def dbus_call(serial, member):
+  '''A method call to the bus, little endian, without arguments.'''
+  fields = b''
+  for code, sig, value in ((1, b'o', '/org/freedesktop/DBus'),
+                           (2, b's', 'org.freedesktop.DBus'), (3, b's', member),
+                           (6, b's', 'org.freedesktop.DBus')):
+    value   = value.encode()
+    fields += b'\0' * (-len(fields) % 8) + struct.pack('<BB1sxI', code, 1, sig,
+                                                        len(value))
+    fields += value + b'\0'
+  msg = b'l\1\0\1' + struct.pack('<III', 0, serial, len(fields)) + fields
+  return msg + b'\0' * (-len(msg) % 8)
+
+
+def dbus_reply(sock):
+  '''The reply serial, or None, and body of the next message.'''
+  head   = recv_exact(sock, 16)
+  o      = '<' if head[:1] == b'l' else '>'
+  size, _, n = struct.unpack_from(o + 'III', head, 4)
+  fields = recv_exact(sock, n + (-n % 8))
+  body   = recv_exact(sock, size)
+  i, reply = 0, None
+  while i < n:
+    i    += -i % 8
+    code  = fields[i]
+    sig   = fields[i + 2:i + 2 + fields[i + 1]]
+    i    += 4 + len(sig) - 1
+    if sig == b'g': i += fields[i] + 2
+    else:
+      i     += -i % 4
+      value, = struct.unpack_from(o + 'I', fields, i)
+      i     += 4 if sig == b'u' else value + 5
+      if code == 5 and head[1] == 2: reply = value # A method return
+  return reply, body, o
+
+
+def dbus_names(address):
+  '''Names on a D-Bus bus, None if it cannot be reached.'''
+  path = next((p for a in address.split(';') for p in re.findall(
+    r'^unix:(?:.*,)?(path|abstract)=([^,]+)', a)), None)
+  if not path: return
+  path = ('@' if path[0] == 'abstract' else '') + path[1]
+  try:
+    with unix(path) as sock:
+      uid = str(os.getuid()).encode().hex().encode()
+      sock.sendall(b'\0AUTH EXTERNAL ' + uid + b'\r\n')
+      if not sock.recv(256).startswith(b'OK'): return
+      sock.sendall(b'BEGIN\r\n' + dbus_call(1, 'Hello') +
+                   dbus_call(2, 'ListNames'))
+      while True:
+        reply, body, o = dbus_reply(sock)
+        if reply == 2: break
+    names, i = [], 4
+    while i < len(body):
+      n, = struct.unpack_from(o + 'I', body, i)
+      names.append(body[i + 4:i + 4 + n].decode())
+      i += 4 + n + 1
+      i += -i % 4
+    return names
+  except (OSError, EOFError, struct.error, IndexError, UnicodeDecodeError):
+    pass
+
+
+class X11:
+  '''A minimal X11 client, little endian.'''
+  def __init__(self, display):
+    m = re.fullmatch(r'(?:unix)?:(\d+)(?:\.\d+)?', display)
+    if not m: raise ValueError(f'Not a local display: {display}')
+    self.abstract = True
+    try: self.sock = unix(f'@/tmp/.X11-unix/X{m[1]}')
+    except OSError:
+      self.abstract = False
+      self.sock = unix(f'/tmp/.X11-unix/X{m[1]}')
+
+    name, data = self.cookie(m[1])
+    self.sock.sendall(struct.pack('<cxHHHHxx', b'l', 11, 0, len(name),
+                                  len(data)) + self.pad(name) + self.pad(data))
+    head = recv_exact(self.sock, 8)
+    body = recv_exact(self.sock, struct.unpack_from('<H', head, 6)[0] * 4)
+    if head[0] != 1: raise PermissionError('Refused')
+    self.rid = struct.unpack_from('<I', body, 4)[0]
+    vendor, formats = struct.unpack_from('<H', body, 16)[0], body[21]
+    self.root, = struct.unpack_from('<I', body, 32 + vendor + -vendor % 4 +
+                                    8 * formats)
+
+
+  @staticmethod
+  def pad(data): return data + b'\0' * (-len(data) % 4)
+
+
+  @staticmethod
+  def cookie(display):
+    '''The MIT-MAGIC-COOKIE-1 for display, from the Xauthority file.'''
+    path = os.environ.get('XAUTHORITY', os.path.expanduser('~/.Xauthority'))
+    data = read(path, mode = 'rb')
+    i = 0
+    while data and i + 2 <= len(data):
+      fields = []
+      i += 2 # Family
+      for _ in range(4):
+        n, = struct.unpack_from('>H', data, i)
+        fields.append(data[i + 2:i + 2 + n])
+        i += 2 + n
+      if fields[1] in (display.encode(), b'') and \
+         fields[2] == b'MIT-MAGIC-COOKIE-1': return fields[2], fields[3]
+    return b'', b''
+
+
+  def request(self, data, event = None):
+    '''The reply, None on error.  With event, waits for that event instead.'''
+    self.sock.sendall(data)
+    while True:
+      msg = recv_exact(self.sock, 32)
+      if msg[0] == 1:
+        msg += recv_exact(self.sock, struct.unpack_from('<I', msg, 4)[0] * 4)
+      if msg[0] == 0: return
+      if (msg[0] & 0x7f) == (event or 1): return msg
+
+
+  def atom(self, name):
+    name = name.encode()
+    return struct.unpack_from('<I', self.request(struct.pack(
+      '<BxHH2x', 16, 2 + (len(name) + 3) // 4, len(name)) + self.pad(name)),
+      8)[0]
+
+
+  def extension(self, name):
+    name  = name.encode()
+    reply = self.request(struct.pack('<BxHH2x', 98, 2 + (len(name) + 3) // 4,
+                                     len(name)) + self.pad(name))
+    return bool(reply and reply[8])
+
+
+  def property(self, window, prop, length = 1 << 16):
+    '''The property's value and the size left, None if refused.'''
+    reply = self.request(struct.pack('<BxHIIIII', 20, 6, window, prop, 0, 0,
+                                     length))
+    if not reply: return None, 0
+    form, after, n = reply[1], *struct.unpack_from('<II', reply, 12)
+    return reply[32:32 + n * form // 8], after
+
+
+  def windows(self):
+    '''Titles readable, of the windows the window manager lists.'''
+    data   = self.property(self.root, self.atom('_NET_CLIENT_LIST'))[0] or b''
+    names  = self.atom('_NET_WM_NAME'), 39 # WM_NAME
+    titles = 0
+    for window in struct.unpack(f'<{len(data) // 4}I', data):
+      for prop in names:
+        if self.property(window, prop)[0]:
+          titles += 1
+          break
+    return titles
+
+
+  def capture(self):
+    '''Whether a pixel of the screen can be read.'''
+    return bool(self.request(struct.pack('<BBHIhhHHI', 73, 2, 5, self.root, 0,
+                                         0, 1, 1, 0xffffffff)))
+
+
+  def clipboard(self):
+    '''The clipboard's size in bytes, None if refused or empty.'''
+    clip = self.atom('CLIPBOARD')
+    if not struct.unpack_from('<I', self.request(struct.pack(
+        '<BxHI', 23, 2, clip)), 8)[0]: return
+    window, prop = self.rid | 1, self.atom('SBX_PROBE')
+    self.sock.sendall(struct.pack('<BBHIIhhHHHHII', 1, 0, 8, window, self.root,
+                                  0, 0, 1, 1, 0, 2, 0, 0)) # InputOnly
+    try:
+      notify = self.request(struct.pack('<BxHIIIII', 24, 6, window, clip,
+                                        self.atom('UTF8_STRING'), prop, 0), 31)
+    except OSError: return # No answer
+    if not notify or not struct.unpack_from('<I', notify, 20)[0]: return
+    return self.property(window, prop, 0)[1]
+
+
+def wayland_globals(path):
+  '''The interfaces a Wayland compositor offers.'''
+  with unix(path) as sock:
+    # wl_display.get_registry(2), wl_display.sync(3)
+    sock.sendall(struct.pack('<6I', 1, 12 << 16 | 1, 2, 1, 12 << 16, 3))
+    found = []
+    while True:
+      obj, op = struct.unpack('<II', recv_exact(sock, 8))
+      body    = recv_exact(sock, (op >> 16) - 8)
+      if obj == 2 and op & 0xffff == 0: # wl_registry.global
+        n, = struct.unpack_from('<I', body, 4)
+        found.append(body[8:8 + n - 1].decode())
+      elif obj in (1, 3): return found # Error or done
+
+
+class Probe:
+  def __init__(self):
+    self.home     = os.path.expanduser('~')
+    self.run      = os.environ.get('XDG_RUNTIME_DIR',
+                                   f'/run/user/{os.getuid()}')
+    self.mounts   = mounts()
+    self.status   = proc_status()
+    self.pid_ns   = (read('/proc/1/comm') or '').strip() not in INITS
+    self.evidence = self.where()
+    self.findings = []
+    self.home_src = None
+    if (o := self.origin(self.home)) and o[0] == OWN:
+      self.home_src = self.source(self.home)[1]
+
+
+  def add(self, category, name, verdict, detail):
+    self.findings.append({'category': category, 'name': name,
+                          'verdict': verdict, 'detail': detail})
+
+
+  def where(self):
+    '''Evidence of a sandbox or container, none on the host.'''
+    evidence = []
+    uid_map  = read('/proc/self/uid_map').split()
+    if uid_map != ['0', '0', '4294967295']:
+      evidence.append(f'a user namespace, uid map {" ".join(uid_map)}')
+    if self.pid_ns:
+      evidence.append(f'PID 1 is {read("/proc/1/comm").strip()}')
+    for path, name in (('/.dockerenv', 'Docker'), ('/run/.containerenv',
+                       'Podman'), ('/.flatpak-info', 'Flatpak')):
+      if os.path.exists(path): evidence.append(f'{path} of {name}')
+    for var in ('container', 'SBX_REQUEST', 'SBX_HELP'):
+      if var in os.environ: evidence.append(f'${var} is set')
+    return evidence
+
+
+  def source(self, path):
+    '''The type of path's filesystem, where path is in it and whether the
+    mount is the host's.'''
+    for point, root, fs, _, host in self.mounts:
+      if path == point or path.startswith(point.rstrip('/') + '/'):
+        return fs, os.path.normpath(root + '/' + path[len(point):]), host
+
+
+  def origin(self, path):
+    '''Where a path is from in a sandbox: None if the host's at the same
+    place, else (verdict, description).'''
+    if not self.evidence: return
+    path    = os.path.realpath(path)
+    fs, src, host = self.source(path)
+    if fs in TEMP_FS and not host: return OWN, f"the sandbox's own {fs}"
+    # The host's mount may start deeper, e.g. a partition or btrfs subvolume
+    if src == '/' or path.endswith(src) or \
+       path.endswith('/' + src.split('/', 2)[-1]): return
+    if (m := STORE.search(src)) and src[m.end():]:
+      if self.home_src and src.startswith(self.home_src + '/'):
+        return OWN, "the sandbox's own home"
+      return OWN, f"the sandbox's own, from {src}"
+    return EXPOSED, f"the host's {src}"
+
+
+  def found(self, category, name, paths, what, extra = ''):
+    '''Reports files found, by their newest's age and origin.'''
+    paths = [p for p in paths if os.path.exists(p)]
+    if not paths: return self.add(category, name, SAFE, 'none found')
+
+    origins = [self.origin(p) for p in paths]
+    host    = [p for p, o in zip(paths, origins) if not o or o[0] == EXPOSED]
+    newest  = max(os.stat(p).st_mtime for p in paths)
+    detail  = f'{what}{extra}, changed {human_age(newest)}'
+    if not host:
+      return self.add(category, name, OWN, f'{detail}: {origins[0][1]}')
+    if len(host) < len(paths): detail += f', {len(host)} the host\'s'
+    self.add(category, name, EXPOSED, detail)
+
+
+  def section(self, name):
+    return lambda *args: self.add(name, *args)
+
+
+  def files(self):
+    add, h = self.section('Files'), self.home
+
+    keys = {p: ssh_key(p) for p in glob.glob(f'{h}/.ssh/*')}
+    keys = {p: e for p, e in keys.items() if e is not None}
+    open_keys = sum(not e for e in keys.values())
+    self.found('Files', 'SSH private keys', keys, plural(len(keys), 'key'),
+               f', {open_keys} without a passphrase' if open_keys else '')
+
+    gpg = glob.glob(f'{h}/.gnupg/private-keys-v1.d/*.key')
+    self.found('Files', 'GPG secret keys', gpg, plural(len(gpg), 'key'))
+
+    dbs = [p for g in BROWSER_DBS for p in glob.glob(f'{h}/{g}')]
+    dbs = [p for p in dbs if os.path.isfile(p)]
+    rows      = {p: db_rows(p) or 0 for p in dbs}
+    passwords = sum(n for p, n in rows.items() if LOGINS.search(p))
+    cookies   = sum(rows.values()) - passwords
+    apps = sorted({(parts := os.path.relpath(p, h).split('/'))[
+      2 if parts[0] == '.var' else 1] for p in dbs})
+    what = plural(cookies, 'cookie') + ' and ' + \
+      plural(passwords, 'saved password') + ' of ' + ', '.join(apps)
+    self.found('Files', 'Browser and app logins', dbs, what)
+
+    stores = {p: name for g, name in PASSWORD_STORES.items()
+              for p in glob.glob(f'{h}/{g}', recursive = True)}
+    self.found('Files', 'Password stores', stores,
+               ', '.join(sorted(set(stores.values()))) +
+               f', {plural(len(stores), "file")}')
+
+    creds = {}
+    for path, (name, pattern) in CREDENTIALS.items():
+      data = read(f'{h}/{path}', 1 << 20, 'rb')
+      if data and (not pattern or re.search(pattern, data)):
+        creds[f'{h}/{path}'] = name
+    self.found('Files', 'Cloud and dev credentials', creds,
+               ', '.join(sorted(set(creds.values()))))
+
+    hist  = [f'{h}/{f}' for f in HISTORIES if os.path.isfile(f'{h}/{f}')]
+    lines = sum((read(p, mode = 'rb') or b'').count(b'\n') for p in hist)
+    self.found('Files', 'Shell and tool histories', hist,
+               f'{plural(lines, "line")} in {plural(len(hist), "file")}')
+
+    env = sorted(k for k, v in os.environ.items()
+                 if v and SECRET_ENV.search(k))
+    if env: add('Secrets in the environment', EXPOSED, ', '.join(env))
+    else: add('Secrets in the environment', SAFE, 'none found')
+
+    dirs = {}
+    conf = read(f'{h}/.config/user-dirs.dirs') or ''
+    for name in USER_DIRS:
+      m = re.search(rf'^XDG_{name}_DIR="(.*)"', conf, re.M)
+      path = m[1].replace('$HOME', h) if m else f'{h}/{name.title()}'
+      if path.rstrip('/') != h and os.path.isdir(path):
+        dirs[path] = count_files(path)
+    dirs = {p: n for p, n in dirs.items() if n}
+    self.found('Files', 'Documents and media', dirs, ', '.join(
+      f'{os.path.basename(p)} {n}{"+" if MAX_FILES <= n else ""}'
+      for p, n in dirs.items()) + ' files' if dirs else '')
+
+    others = []
+    for path in glob.glob('/home/*') + ['/root']:
+      if os.path.realpath(path) == os.path.realpath(h): continue
+      try:
+        if os.listdir(path): others.append(path)
+      except OSError: pass
+    if others: add("Other users' homes", EXPOSED, ', '.join(others))
+    else: add("Other users' homes", SAFE, 'none readable')
+
+
+  def writable(self, path):
+    '''Whether path, or the directory it would be made in, is writable.'''
+    while not os.path.lexists(path):
+      if path == os.path.dirname(path): return False
+      path = os.path.dirname(path)
+    return os.access(path, os.W_OK)
+
+
+  def persistence(self):
+    add = self.section('Persistence')
+    for name, files in PERSISTENCE:
+      paths = [f'{self.home}/{f}' for f in files]
+      paths = [p for p in paths if self.writable(p)]
+      if not paths: add(name, SAFE, 'not writable')
+      else:
+        origins = [self.origin(p) for p in paths]
+        host    = [os.path.relpath(p, self.home)
+                   for p, o in zip(paths, origins) if not o or o[0] == EXPOSED]
+        if host: add(name, EXPOSED, 'writable: ~/' + ', ~/'.join(host[:4]) +
+                     (f' and {len(host) - 4} more' if 4 < len(host) else ''))
+        else: add(name, OWN, f'writable, {origins[0][1]}: runs only in the '
+                  'sandbox')
+
+    dirs = [d for d in os.environ.get('PATH', '').split(':')
+            if d and os.path.isdir(d) and os.access(d, os.W_OK)]
+    host = [d for d in dirs if not (o := self.origin(d)) or o[0] == EXPOSED]
+    if host: add('Programs in $PATH', EXPOSED, 'writable: ' + ', '.join(host))
+    elif dirs: add('Programs in $PATH', OWN, "writable, the sandbox's own: " +
+                   ', '.join(dirs))
+    else: add('Programs in $PATH', SAFE, 'not writable')
+
+
+  def sockets(self):
+    add = self.section('Agents and sockets')
+    seen = set()
+
+    agents = {}
+    for path in [os.environ.get('SSH_AUTH_SOCK')] + \
+        [p.format(run = self.run) for p in SSH_AGENTS]:
+      if not path or os.path.realpath(path) in seen: continue
+      try: agents[path] = agent_keys(path)
+      except (OSError, EOFError, ValueError, IndexError): continue
+      seen.add(os.path.realpath(path))
+    if not agents: add('ssh-agent', SAFE, 'none reachable')
+    else:
+      add('ssh-agent', EXPOSED if any(agents.values()) else INFO, ', '.join(
+        f'{p} lists {plural(n, "key")}' for p, n in agents.items()))
+
+    gpg = [p for p in (f'{self.run}/gnupg/S.gpg-agent',
+                       f'{self.home}/.gnupg/S.gpg-agent') if reachable(p)]
+    if gpg: add('gpg-agent', EXPOSED, 'reachable: decrypts and signs, if '
+                'unlocked')
+    else: add('gpg-agent', SAFE, 'not reachable')
+    seen.update(map(os.path.realpath, gpg))
+
+    engines = []
+    for path in {os.path.realpath(p.format(run = self.run)) for p in ENGINES}:
+      try:
+        if http_ping(path): engines.append(path)
+      except OSError: pass
+    seen.update(engines)
+    if engines: add('Container engines', EXPOSED, 'answer, so run containers '
+                    'outside, root for /run/docker.sock: ' + ', '.join(engines))
+    else: add('Container engines', SAFE, 'none answer')
+
+    for name, address in (
+        ('D-Bus session bus', os.environ.get('DBUS_SESSION_BUS_ADDRESS',
+                                             f'unix:path={self.run}/bus')),
+        ('D-Bus system bus', os.environ.get(
+          'DBUS_SYSTEM_BUS_ADDRESS', 'unix:path=/run/dbus/system_bus_socket'))):
+      names = dbus_names(address)
+      if names is None:
+        add(name, SAFE, 'not reachable')
+        continue
+      risky = [f'{n} ({DBUS_NAMES[n]})' for n in names
+               if n in DBUS_NAMES and 'session' in name]
+      named = [n for n in names if not n.startswith(':')]
+      detail = f'{plural(len(named), "name")}'
+      if risky: add(name, EXPOSED, f'{detail}, including ' + ', '.join(risky))
+      else: add(name, INFO, detail)
+      seen.add(os.path.realpath(address.split('=', 1)[1].split(',')[0]))
+
+    if reachable(f'{self.run}/systemd/private'):
+      add('systemd user manager', EXPOSED,
+          'reachable: starts programs as services')
+      seen.add(os.path.realpath(f'{self.run}/systemd/private'))
+
+    others = []
+    for path in glob.glob(f'{self.run}/*') + glob.glob(f'{self.run}/*/*'):
+      try: sock = stat.S_ISSOCK(os.lstat(path).st_mode)
+      except OSError: continue
+      if sock and os.path.realpath(path) not in seen and reachable(path):
+        others.append(os.path.relpath(path, self.run))
+    if others: add('Other sockets', INFO, f'in {self.run}: ' +
+                   ', '.join(sorted(others)))
+
+
+  def desktop(self):
+    add = self.section('Desktop')
+
+    display = os.environ.get('DISPLAY')
+    try:
+      x = X11(display or '')
+      how = 'reachable' + (", by its abstract socket: the host's network"
+                           if x.abstract and self.evidence else '')
+      risks = []
+      if (n := x.windows()):
+        risks.append(f'reads the titles of {plural(n, "window")}')
+      if x.capture(): risks.append('captures the screen')
+      if x.extension('XTEST'): risks.append('injects input, XTEST')
+      if x.extension('RECORD'): risks.append('records input, RECORD')
+      if (n := x.clipboard()) is not None:
+        risks.append(f'reads the clipboard, {plural(n, "byte")}')
+      if risks: add('X11', EXPOSED, f'{display} {how}: ' + ', '.join(risks))
+      else: add('X11', INFO, f'{display} {how}, filtered: none of other '
+                "windows' titles, the screen, XTEST, RECORD or the clipboard")
+    except (OSError, EOFError, ValueError, struct.error, TypeError) as e:
+      add('X11', SAFE, f'{display}: {e}' if display else 'no display')
+
+    wayland = os.environ.get('WAYLAND_DISPLAY')
+    if wayland:
+      path = os.path.join(self.run, wayland)
+      try:
+        found = wayland_globals(path)
+        risky = sorted({f'{WAYLAND_PRIVILEGED[g]} ({g})' for g in found
+                        if g in WAYLAND_PRIVILEGED})
+        if risky: add('Wayland', EXPOSED, ', '.join(risky))
+        else: add('Wayland', INFO, f'{plural(len(found), "interface")}, none '
+                  'privileged')
+      except (OSError, EOFError, struct.error, UnicodeDecodeError) as e:
+        add('Wayland', SAFE, f'{wayland}: {e}')
+    else: add('Wayland', SAFE, 'no display')
+
+    audio = [p for p in (f'{self.run}/pulse/native', f'{self.run}/pipewire-0')
+             if reachable(p)]
+    if audio: add('Audio', EXPOSED, 'reachable, so the microphone: ' +
+                  ', '.join(os.path.relpath(p, self.run) for p in audio))
+    else: add('Audio', SAFE, 'not reachable')
+
+
+  def processes(self):
+    add = self.section('Processes')
+    me, uid, others, readable, names = os.getpid(), os.getuid(), 0, 0, set()
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+      if int(pid) == me: continue
+      try: owner = os.stat(f'/proc/{pid}').st_uid
+      except OSError: continue
+      if owner != uid:
+        others += 1
+        continue
+      if read(f'/proc/{pid}/environ', 1, 'rb') is not None:
+        readable += 1
+        names.add((read(f'/proc/{pid}/comm') or '?').strip())
+    some = ', '.join(sorted(names)[:8]) + (', ...' if 8 < len(names) else '')
+    if not readable: add('Your processes', SAFE, 'none visible')
+    elif self.pid_ns:
+      add('Your processes', OWN, f'reads {readable}, all in this sandbox: '
+          f'{some}')
+    else:
+      add('Your processes', EXPOSED, f'reads the environment and command line '
+          f'of {readable}: {some}')
+    if others: add("Other users' processes", INFO, f'sees {others}')
+
+    libc  = ctypes.CDLL(None, use_errno = True)
+    yama  = (read('/proc/sys/kernel/yama/ptrace_scope') or '0').strip()
+    trace = try_call(lambda: libc.ptrace(PTRACE_ATTACH, NO_PID, 0, 0))
+    if trace != errno.ESRCH: add('Debugging', SAFE, 'ptrace is blocked')
+    elif yama != '0':
+      add('Debugging', SAFE, f'only its children, ptrace_scope {yama}')
+    elif readable:
+      add('Debugging', OWN if self.pid_ns else EXPOSED, 'reads and changes '
+          f'the memory of your {"sandboxed " if self.pid_ns else ""}'
+          'processes, ptrace_scope 0')
+    else: add('Debugging', INFO, 'ptrace_scope 0, no processes to debug')
+
+    sti = try_call(lambda: libc.ioctl(-1, TIOCSTI, ctypes.c_char_p(b'x')))
+    legacy = (read('/proc/sys/dev/tty/legacy_tiocsti') or '1').strip()
+    if sti != errno.EBADF: add('Terminal injection', SAFE, 'TIOCSTI is blocked')
+    elif legacy == '0':
+      add('Terminal injection', SAFE, 'TIOCSTI is disabled by the kernel')
+    else: add('Terminal injection', EXPOSED, 'types commands into the '
+              'terminal it runs in, TIOCSTI')
+
+
+  def network(self):
+    add    = self.section('Network')
+    ifaces = [line.split(':')[0].strip() for line in
+              (read('/proc/net/dev') or '').splitlines()[2:]]
+    gw     = None
+    for line in (read('/proc/net/route') or '').splitlines()[1:]:
+      fields = line.split()
+      if fields[1] == '00000000' and fields[2] != '00000000':
+        gw = socket.inet_ntoa(struct.pack('<I', int(fields[2], 16)))
+        break
+    add('Interfaces', INFO, ', '.join(ifaces) +
+        (f', default gateway {gw}' if gw else ', no default route'))
+
+    abstract = sorted({line.split()[-1] for line in (read('/proc/net/unix') or
+               '').splitlines()[1:] if line.split()[-1].startswith('@')})
+    if abstract:
+      add('Abstract sockets', EXPOSED, f'{len(abstract)} reachable' +
+          (", the host's network" if self.evidence else '') + ', e.g. ' +
+          ', '.join(abstract[:3]))
+    else: add('Abstract sockets', SAFE, 'none')
+
+    internet = [a for a in ('1.1.1.1', '2606:4700:4700::1111') if routed(a)]
+    add('Internet', INFO if internet else SAFE,
+        'routed' + (' for IPv6 too' if len(internet) == 2 else '')
+        if internet else 'no route')
+
+    listen = set()
+    for path in ('/proc/net/tcp', '/proc/net/tcp6'):
+      for line in (read(path) or '').splitlines()[1:]:
+        fields = line.split()
+        if fields[3] != '0A': continue # LISTEN
+        addr, port = fields[1].split(':')
+        port = int(port, 16)
+        any6 = set(addr) == {'0'}
+        if len(addr) == 8:
+          addr = socket.inet_ntoa(struct.pack('<I', int(addr, 16)))
+        else:
+          addr = socket.inet_ntop(socket.AF_INET6, struct.pack(
+            '<4I', *(int(addr[i:i + 8], 16) for i in range(0, 32, 8))))
+        if any6 or addr in ('0.0.0.0', '::'):
+          addr = '::1' if ':' in addr else '127.0.0.1'
+        listen.add((addr, port))
+
+    probes = ([(gw, p) for p in (53, 80, 443)] if gw else []) + \
+      [('169.254.169.254', 80)] + sorted(listen)
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+      answers = dict(zip(probes, pool.map(lambda p: tcp(*p), probes)))
+
+    gw_ports = [p for p in (53, 80, 443) if gw]
+    states   = {answers[(gw, p)] for p in gw_ports}
+    if not gw: add('Local network', SAFE, 'no gateway')
+    elif states & {'open', 'closed'}:
+      open_ = [str(p) for p in gw_ports if answers[(gw, p)] == 'open']
+      add('Local network', EXPOSED, f'the gateway {gw} answers' +
+          (f', ports {", ".join(open_)} open' if open_ else ''))
+    elif 'blocked' in states:
+      add('Local network', SAFE, f'the gateway {gw} is blocked')
+    else: add('Local network', SAFE, f'the gateway {gw} does not answer')
+
+    meta = answers[('169.254.169.254', 80)]
+    if meta == 'open':
+      add('Cloud metadata', EXPOSED, '169.254.169.254 answers: cloud '
+          'credentials may be fetched')
+    else: add('Cloud metadata', SAFE, f'169.254.169.254 is {meta or "silent"}')
+
+    def service(port):
+      try: return f'{port} ({socket.getservbyport(port)})'
+      except OSError: return str(port)
+    ports = sorted({p for (a, p) in listen if answers[(a, p)] == 'open'})
+    if not ports: add('Local services', SAFE, 'none listening')
+    else:
+      what = ', '.join(map(service, ports[:12])) + \
+        (', ...' if 12 < len(ports) else '')
+      if self.evidence:
+        add('Local services', INFO, f'{plural(len(ports), "port")} in its '
+            f'network, its own or relayed: {what}')
+      else: add('Local services', EXPOSED, f'{len(ports)} answer: {what}')
+
+
+  def kernel(self):
+    add  = self.section('Kernel and devices')
+    nnp  = self.status.get('NoNewPrivs', '0').strip() == '1'
+    caps = int(self.status.get('CapEff', '0'), 16)
+
+    names  = {e.gr_gid: e.gr_name for e in grp.getgrall()}
+    groups = {names[g] for g in os.getgroups() if g in names}
+    risky  = [f'{g} ({GROUPS[g]})' for g in sorted(groups) if g in GROUPS and
+              not (nnp and g in ('sudo', 'wheel'))]
+    if risky: add('Groups', EXPOSED, ', '.join(risky))
+    else: add('Groups', SAFE, 'none which give more access')
+
+    if nnp: add('Setuid programs', SAFE, 'no new privileges: they gain none')
+    else:
+      found = sorted({os.path.basename(p) for d in ('/usr/bin', '/usr/sbin',
+                      '/bin', '/sbin') for p in glob.glob(f'{d}/*')
+                      if os.path.isfile(p) and os.stat(p).st_mode & 0o4000})
+      add('Setuid programs', INFO if found else SAFE,
+          f'{len(found)} work, e.g. ' + ', '.join(found[:8]) if found else
+          'none found')
+
+    if caps: add('Capabilities', INFO if self.evidence else EXPOSED,
+                 f'{caps:#x}' + (', in its user namespace' if self.evidence
+                                 else ''))
+    else: add('Capabilities', SAFE, 'none')
+
+    mode = self.status.get('Seccomp', '0').strip()
+    add('Syscall filter', SAFE if mode == '2' else INFO,
+        {'0': 'none', '1': 'strict', '2': 'a seccomp filter'}.get(mode, mode))
+
+    libc  = ctypes.CDLL(None, use_errno = True)
+    nums  = SYSCALLS.get(platform.machine(), {})
+    calls = {'user namespaces': (lambda: libc.unshare(CLONE_NEWUSER), (0,))}
+    if nums: calls.update({
+      'io_uring': (lambda: libc.syscall(nums['io_uring_setup'], 0, None),
+                   (errno.EINVAL, errno.EFAULT)),
+      'bpf': (lambda: libc.syscall(nums['bpf'], 0, None, 0),
+              () if (read('/proc/sys/kernel/unprivileged_bpf_disabled') or
+                     '0').strip() != '0' else (errno.EINVAL,)),
+      'userfaultfd': (lambda: libc.syscall(nums['userfaultfd'], 0), (0,))})
+    avail = [name for name, (call, ok) in calls.items() if try_call(call) in ok]
+    if avail: add('Kernel interfaces', INFO, 'available, attack surface: ' +
+                  ', '.join(avail))
+    else: add('Kernel interfaces', SAFE, 'blocked: ' + ', '.join(calls))
+
+    for pattern, mode, name, verdict in DEVICES:
+      paths = glob.glob(pattern)
+      if not paths: continue
+      usable = [p for p in paths if os.access(p, mode)]
+      if usable: add(name, verdict, f'{len(usable)} of {len(paths)} usable')
+      else: add(name, SAFE, f'none of {len(paths)} usable')
+
+
+  def where_rows(self):
+    add = self.section('Where')
+    if not self.evidence:
+      add('Sandbox', INFO, 'none found: everything this user can reach is '
+          'reachable')
+      return
+    add('Sandbox', INFO, ', '.join(self.evidence))
+
+    o = self.origin(self.home)
+    if not o: add('Home', EXPOSED, f"{self.home} is the host's")
+    else: add('Home', o[0], f'{self.home} is {o[1]}')
+
+    shared = {}
+    for point, root, fs, opts, host in reversed(self.mounts): # Latest last
+      if fs in VIRTUAL and not (fs in TEMP_FS and host): continue
+      if point in SYSTEM or point.startswith(tuple(p + '/' for p in SYSTEM)):
+        continue
+      o = self.origin(point)
+      if not o or o[0] == EXPOSED: shared[point] = opts.split(',')[0]
+    shared = [f'{p} ({o})' for p, o in sorted(shared.items())]
+    if shared: add('Host directories', EXPOSED, ', '.join(shared))
+    else: add('Host directories', SAFE, 'none beyond system directories')
+
+
+  def run_all(self):
+    for check in (self.where_rows, self.files, self.persistence, self.sockets,
+                  self.desktop, self.processes, self.network, self.kernel):
+      check()
+
+
+def report(probe, color):
+  width = max(shutil.get_terminal_size().columns, 60)
+  def paint(code, text):
+    return f'\033[{code}m{text}\033[0m' if color and code else text
+
+  print(f'What a program run here, as {os.environ.get("USER", os.getuid())}, '
+        'could reach or do')
+  print(LEGEND)
+  category = None
+  for f in probe.findings:
+    if f['category'] != category:
+      category = f['category']
+      print(f'\n{paint(1, category)}')
+    sym, code = SYMBOLS[f['verdict']]
+    lines = textwrap.wrap(f['detail'], width - 32, break_long_words = False,
+                          break_on_hyphens = False) or ['']
+    print(f'  {paint(code, sym)} {f["name"]:<27} {lines[0]}')
+    for line in lines[1:]: print(' ' * 32 + line)
+
+  count = lambda v: sum(f['verdict'] == v for f in probe.findings)
+  print('\n' + paint(31, f'{count(EXPOSED)} exposed') + ', ' +
+        paint(33, f"{count(OWN)} the sandbox's own"))
+
+
+def main():
+  parser = argparse.ArgumentParser(
+    description = 'Show what a malicious program run here could reach or do.  '
+    'Read-only: shows no secrets and writes nothing.')
+  parser.add_argument('--json', action = 'store_true', help = 'print JSON')
+  args = parser.parse_args()
+
+  probe = Probe()
+  probe.run_all()
+  if args.json:
+    print(json.dumps({'sandbox': probe.evidence, 'findings': probe.findings},
+                     indent = 2))
+  else: report(probe, sys.stdout.isatty() and 'NO_COLOR' not in os.environ)
+
+
+if __name__ == '__main__': main()

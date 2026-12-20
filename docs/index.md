@@ -70,6 +70,7 @@ guides/grants
 guides/ssh-agent
 guides/images
 guides/limits
+guides/probe
 ```
 
 ```{toctree}

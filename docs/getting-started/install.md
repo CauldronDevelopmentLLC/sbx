@@ -49,7 +49,7 @@ This installs, under `/usr/local` or `$PREFIX`:
 
 | What | Where |
 |---|---|
-| `sbx`, `sbx-portal`, `sbx-x11`, `sbx-broker` | `bin` |
+| `sbx`, `sbx-portal`, `sbx-x11`, `sbx-broker`, `sbx-probe` | `bin` |
 | Templates, including the default rules in `global`, images and `app.sh` | `lib/sbx` |
 | bash completion | `share/bash-completion/completions/sbx` |
 | fish completion | `share/fish/vendor_completions.d/sbx.fish` |
