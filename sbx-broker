@@ -218,6 +218,7 @@ class Broker:
     dialog.set_position(Gtk.WindowPosition.CENTER)
 
     spin = Gtk.SpinButton.new_with_range(1, 999, 1)
+    spin.set_numeric(True)
     spin.set_value(self.duration[0])
     units = Gtk.ComboBoxText()
     for unit in UNITS: units.append(unit, unit)
@@ -251,8 +252,11 @@ class Broker:
       spin.update() # Typed but not yet applied
       return spin.get_value_as_int(), units.get_active_id()
 
-    def relabel(*_):
-      n, unit = duration()
+    def relabel(*_): # As typed, which duration() applies
+      lo, hi = spin.get_range()
+      try: n = int(min(max(int(spin.get_text()), lo), hi))
+      except ValueError: return # Empty
+      unit = units.get_active_id()
       unit = unit[:-1] if n == 1 else unit
       deny_for.set_label(f'Deny for {n} {unit}')
       allow_for_bt.set_label(f'{allow_for} {n} {unit}')
@@ -263,7 +267,7 @@ class Broker:
       reply(answer if answer in (DENY_FOR, ALLOW, ALLOW_FOR) else DENY, n,
             unit)
 
-    spin.connect('value-changed', relabel)
+    spin.connect('changed', relabel) # Its text
     units.connect('changed', relabel)
     relabel()
     dialog.connect('response', respond)
