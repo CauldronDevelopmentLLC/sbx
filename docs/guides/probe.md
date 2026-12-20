@@ -4,14 +4,21 @@
 the probe runs, as your user.  Run it on the host, then in a sandbox, to
 compare.
 
+It is installed with sbx.  To try it first, it needs only Python:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CauldronDevelopmentLLC/sbx/refs/heads/main/sbx-probe | python3 -
+```
+
 ```sh
 sbx-probe
 sbx run -C python3 <name> - < "$(command -v sbx-probe)"
 sbx enter <name> -- python3 - < "$(command -v sbx-probe)"
 ```
 
-The second runs it in a sandbox in place of its command, read by `python3`
-from its input, since sandboxes may not see where it is installed.  The third
+The first checks your system as it is.  The second runs it in a sandbox in
+place of its command, read by `python3` from its input, since sandboxes may
+not see where it is installed.  The third
 runs it in a running sandbox, with the access granted to it while it runs.
 The same works for containers, e.g. `docker run -i --rm <image> python3 - <
 "$(command -v sbx-probe)"`.  `--json` prints the findings as JSON, e.g.

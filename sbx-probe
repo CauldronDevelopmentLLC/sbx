@@ -988,6 +988,9 @@ class Probe:
       if fs in VIRTUAL and not (fs in TEMP_FS and host): continue
       if point in SYSTEM or point.startswith(tuple(p + '/' for p in SYSTEM)):
         continue
+      try:
+        if stat.S_ISSOCK(os.stat(point).st_mode): continue # See Agents
+      except OSError: continue
       o = self.origin(point)
       if not o or o[0] == EXPOSED: shared[point] = opts.split(',')[0]
     shared = [f'{p} ({o})' for p, o in sorted(shared.items())]

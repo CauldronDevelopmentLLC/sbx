@@ -36,6 +36,16 @@ sbx does not stop:
 See [Security model](concepts/security.md) for each layer and its
 limitations.
 
+## Check your exposure now with sbx-probe
+
+Run [`sbx-probe`](guides/probe.md) on your system to see what any program you
+run can reach today, e.g. your keys, browser logins, screen and keyboard.  It
+needs only Python:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CauldronDevelopmentLLC/sbx/refs/heads/main/sbx-probe | python3 -
+```
+
 ## Where to start
 
 [Install](getting-started/install.md) sbx, then make

@@ -11,6 +11,46 @@ needs: a private home, the directories you choose, the internet but not your
 local network, and a display it cannot use to spy on other applications.  It
 needs no root privileges, daemons or OCI container images.
 
+## Check your exposure now with sbx-probe
+
+``sbx-probe`` shows what any program you run, e.g. a malicious ``npm``
+package or an AI agent, can reach on your system today: keys, browser logins,
+credentials, startup files to persist in, your screen, keyboard and
+clipboard, other processes and your network.  It is read-only, shows no
+secrets and needs only Python, not sbx:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CauldronDevelopmentLLC/sbx/refs/heads/main/sbx-probe | python3 -
+```
+
+E.g. on a test server with a virtual display, outside a sandbox:
+
+```text
+  ! Shell startup files         writable: ~/.bashrc, ~/.profile, ~/.bash_profile, ~/.bash_login and 5 more
+  ! gpg-agent                   reachable: decrypts and signs, if unlocked
+  ! X11                         :55 reachable: reads the titles of 1 window, captures the screen, injects input, XTEST, records input, RECORD, reads the clipboard, 8 bytes
+  ! Your processes              reads the environment and command line of 4: Xvfb, bash, dbus-daemon, python3
+  ! Abstract sockets            7 reachable, e.g. @/tmp/.X11-unix/X55, ...
+
+14 exposed, 0 the sandbox's own
+```
+
+In a sandbox with the default rules and ``x11``:
+
+```text
+  ~ Shell startup files         writable, the sandbox's own home: runs only in the sandbox
+  - gpg-agent                   not reachable
+    X11                         :64 reachable, filtered: none of other windows' titles, the screen, XTEST, RECORD or the clipboard
+  ~ Your processes              reads 1, all in this sandbox: bwrap
+  - Abstract sockets            none
+
+0 exposed, 8 the sandbox's own
+```
+
+``~`` marks what is the sandbox's own, e.g. its private home, which a probe
+unaware of sbx would mistake for yours.  See [See what a program can
+reach](https://cauldrondevelopmentllc.github.io/sbx/guides/probe.html).
+
 ## Quick start
 
 See *Install*, then:
@@ -129,10 +169,6 @@ Their update-hooks run in a sandbox, see
 ``sbx grant list``, ``sbx grant revoke <name> <n>...`` and ``sbx grant edit
 <name>`` show and change the access granted to sandboxes beyond their config,
 see [Grants](https://cauldrondevelopmentllc.github.io/sbx/guides/grants.html).
-
-``sbx-probe`` shows what a malicious program could reach or do where it runs.
-Compare the host with a sandbox, e.g. ``sbx run -C python3 <name> - <
-"$(command -v sbx-probe)"``, see [See what a program can reach](https://cauldrondevelopmentllc.github.io/sbx/guides/probe.html).
 
 ``sbx rename <old> <new>`` renames a sandbox's config and home.  Files shared
 with it through the file dialog are not carried over.
