@@ -54,7 +54,7 @@ _sbx_completions() {
       '')              opts="-v --verbose" ;;
       create)          opts="-t --template -r --rule" ;;
       run)             opts="-C --command --cgroup-parent --usage" ;;
-      delete|template) opts="-f --force" ;;
+      delete|template|image) opts="-f --force" ;;
       list-rules)      opts="-c --config" ;;
     esac
     COMPREPLY=( $(compgen -W "$opts -h --help" -- "$cur") )
@@ -78,8 +78,12 @@ _sbx_completions() {
       ;;
 
     image) # Its subcommand, then image names
-      if [ $n = 0 ]; then COMPREPLY=( $(compgen -W "update" -- "$cur") )
-      else COMPREPLY=( $(compgen -W "$(_sbx_configs images)" -- "$cur") ); fi
+      if [ $n = 0 ]; then
+        COMPREPLY=( $(compgen -W "update list delete" -- "$cur") )
+      elif [ "${COMP_WORDS[2]}" != list ]; then
+        COMPREPLY=( $(compgen -W "$(sbx image list 2>/dev/null |
+                                    awk 'NR > 1 {print $1}')" -- "$cur") )
+      fi
       ;;
 
     run|update|rename|delete|show|edit|template) # Sandbox, run's arguments

@@ -92,7 +92,10 @@ end
 
 # 'image': its subcommand, then image names
 complete -x -c sbx -n '__fish_seen_subcommand_from image; and test (__fish_sbx_nargs) = 0' -a update -d 'Install or update images'
-complete -x -c sbx -n '__fish_seen_subcommand_from image; and test (__fish_sbx_nargs) -ge 1' -a '(__fish_sbx_configs images)' -d Image
+complete -x -c sbx -n '__fish_seen_subcommand_from image; and test (__fish_sbx_nargs) = 0' -a list -d 'List images, installed or defined'
+complete -x -c sbx -n '__fish_seen_subcommand_from image; and test (__fish_sbx_nargs) = 0' -a delete -d 'Delete installed images'
+complete -x -c sbx -n '__fish_seen_subcommand_from image; and __fish_seen_subcommand_from update delete; and test (__fish_sbx_nargs) -ge 1' -a '(sbx image list 2>/dev/null | tail -n +2 | string replace -r " .*" "")' -d Image
+complete -f -c sbx -n '__fish_seen_subcommand_from image; and __fish_seen_subcommand_from delete' -s f -l force -d 'Delete without asking'
 
 # 'enter': a running sandbox or PID, then the command and its arguments
 complete -x -c sbx -n '__fish_seen_subcommand_from enter; and test (__fish_sbx_nargs) = 0' -a '(__fish_sbx_running)'

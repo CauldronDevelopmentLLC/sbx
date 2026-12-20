@@ -91,6 +91,26 @@ try:
   sbx('update', NAME)
   check('removed once the sandbox exits', versions() == ['5', '6'], versions())
 
+  r = sbx('image', 'list')
+  check('list shows the version and definition', r.returncode == 0 and
+        any(l.split() == ['app', '6', f'{DEF}/config.yml'] for l in r.stdout.splitlines()), (r.stdout, r.stderr))
+
+  p = subprocess.Popen([SBX, 'run', NAME, '-C', 'bash', '--', '-c', 'echo ready; read'],
+                       stdin = subprocess.PIPE, stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
+  ready = p.stdout.readline() == 'ready\n'
+  r = sbx('image', 'delete', '-f', 'app')
+  p.communicate('\n', timeout = 30)
+  check('delete refused while a sandbox runs it', ready and r.returncode == 1 and 'running sandbox' in r.stderr and
+        os.path.isdir(f'{IMAGES}/app/6'), (ready, r.returncode, r.stderr))
+  r = sbx('image', 'delete', '-f', 'app')
+  check('delete removes the image, keeps its definition', r.returncode == 0 and not os.path.exists(f'{IMAGES}/app') and
+        os.path.exists(f'{DEF}/config.yml'), (r.returncode, r.stderr))
+  r = sbx('image', 'list')
+  check('list shows definitions not installed', any(l.split() == ['app', '-', f'{DEF}/config.yml']
+                                                     for l in r.stdout.splitlines()), r.stdout)
+  r = sbx('image', 'delete', '-f', 'app')
+  check('delete of an image not installed', r.returncode == 1 and 'not installed' in r.stderr, r.stderr)
+
   write(f'{tmp}/wheels/version', '')
   r = sbx('update', NAME)
   check('hook failure is sbx update\'s exit code', r.returncode == 1 and 'No version found' in r.stderr,

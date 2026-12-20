@@ -115,6 +115,8 @@ running, give a PID from ``sbx ps``.
 
 ``sbx update <name>`` updates the images the sandbox binds, e.g. the program a
 template installed, and ``sbx image update <image>...`` the images given.
+``sbx image list`` lists images and ``sbx image delete <image>...`` deletes
+installed ones.
 Their update-hooks run in a sandbox, see
 [Images](docs/configuration.md#images).
 

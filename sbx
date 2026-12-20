@@ -1868,6 +1868,56 @@ class SBX:
   def image_update(self): self.update_images(self.args.names)
 
 
+  def image_list(self):
+    '''Images installed or defined, their current version and definition.'''
+    roots = (self.expand_path(SANDBOX_IMAGES), self.expand_path(IMAGE_CONFIGS),
+             f'{SBX_LIB}/images')
+    names = sorted({n.removesuffix('.yml') for root in roots
+                    if os.path.isdir(root) for n in os.listdir(root)
+                    if not n.startswith('.')})
+    rows = [('IMAGE', 'VERSION', 'DEFINITION')]
+    for name in names:
+      try: version = os.readlink(self.find_image(name))
+      except SBError: version = '-'
+      rows.append((name, version, self.image_config(name) or '-'))
+
+    widths = [max(len(row[i]) for row in rows) for i in range(2)]
+    for name, version, config in rows:
+      print(f'{name:<{widths[0]}} {version:<{widths[1]}} {config}')
+
+
+  def image_delete(self):
+    '''Installed images, unless a sandbox runs one of their versions, see
+    lock_image().  Definitions are kept.'''
+    paths = []
+    for name in self.args.names:
+      self.image_config(name) # Checks the name
+      paths.append(self.expand_path(f'{SANDBOX_IMAGES}/{name}'))
+      if not os.path.isdir(paths[-1]):
+        raise SBError(f'Image "{name}" is not installed')
+
+    if not self.args.force:
+      names = ', '.join(f'"{name}"' for name in self.args.names)
+      plural   = 's' if 1 < len(paths) else ''
+      response = input(f'Delete image{plural} {names}? [Yes/No] ')
+      if not response.lower() in ('yes', 'y'): return
+
+    for name, path in zip(self.args.names, paths):
+      fds = [os.open(path, os.O_RDONLY | os.O_DIRECTORY)]
+      try:
+        fcntl.flock(fds[0], fcntl.LOCK_EX) # Not while it is updated
+        for version in os.listdir(path):
+          version = f'{path}/{version}'
+          if os.path.islink(version) or not os.path.isdir(version): continue
+          fds.append(os.open(version, os.O_RDONLY | os.O_DIRECTORY))
+          try: fcntl.flock(fds[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+          except BlockingIOError:
+            raise SBError(f'Image "{name}" is used by a running sandbox')
+        shutil.rmtree(path)
+      finally:
+        for fd in fds: os.close(fd)
+
+
   def update_images(self, names):
     for name in names:
       rc = self.update_image(name)
@@ -2136,6 +2186,13 @@ img_upd    = img_subs.add_parser(
   'update', help = 'install or update images with their update-hook')
 img_upd.add_argument('names', nargs = '+', metavar = 'name',
                      help = 'name of the image')
+img_subs.add_parser('list', help = 'list images, installed or defined')
+img_del    = img_subs.add_parser(
+  'delete', help = 'delete installed images, keeping their definitions')
+img_del.add_argument('names', nargs = '+', metavar = 'name',
+                     help = 'name of the image')
+img_del.add_argument(
+  '--force', '-f', action = 'store_true', help = 'delete without asking')
 
 ren_parser = subs.add_parser('rename', help = 'rename an existing sandbox')
 ren_parser.add_argument('name', help = 'current name of the sandbox')

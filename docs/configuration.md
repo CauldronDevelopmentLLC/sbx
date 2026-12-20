@@ -143,7 +143,9 @@ only:
 Binding a missing image runs its ``update-hook``, one at a time, so the
 program is installed on the first run.  ``sbx update <sandbox>`` updates the
 images the sandbox binds and ``sbx image update <image>...`` the images
-given.
+given.  ``sbx image list`` lists images, installed or defined, and ``sbx
+image delete <image>...`` deletes installed images, unless a running sandbox
+uses them, keeping their definitions.
 
 The hook runs in a sandbox, as it handles downloads, with the ``update``
 rule and those in ``update-use``.  It may write only its image,
