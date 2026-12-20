@@ -6,6 +6,8 @@ FISH     := $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d
 TMPFILES := $(DESTDIR)$(PREFIX)/lib/tmpfiles.d
 PROGRAMS := sbx sbx-portal sbx-x11 sbx-broker
 SPHINX   ?= sphinx-build # pip install -r docs/requirements.txt
+VERSION  := $(shell sed -n "s/^VERSION = '\(.*\)'.*/\1/p" sbx)
+DEB      := sbx_$(VERSION)_all.deb
 
 install: root
 	install -d $(BIN) $(LIB) $(BASH) $(FISH) $(TMPFILES)
@@ -24,8 +26,8 @@ uninstall: root
 	rm -rf $(LIB)
 
 root:
-	@[ "$$(id -u)" = 0 ] || { echo 'Run as root, e.g. "sudo make install"' >&2; \
-	  exit 1; }
+	@[ -n "$(DESTDIR)" ] || [ "$$(id -u)" = 0 ] || \
+	  { echo 'Run as root, e.g. "sudo make install"' >&2; exit 1; }
 
 check:
 	tests/sbx-x11
@@ -39,4 +41,15 @@ check:
 docs:
 	$(SPHINX) -W --keep-going -n -b html docs docs/_build/html
 
-.PHONY: install uninstall root check docs
+deb:
+	rm -rf build/deb
+	$(MAKE) install DESTDIR=build/deb PREFIX=/usr
+	install -d build/deb/DEBIAN
+	sed 's/@VERSION@/$(VERSION)/' deb/control > build/deb/DEBIAN/control
+	install -m 755 deb/postinst build/deb/DEBIAN
+	dpkg-deb --root-owner-group --build build/deb $(DEB)
+
+version:
+	@echo $(VERSION)
+
+.PHONY: install uninstall root check docs deb version

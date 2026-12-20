@@ -1,0 +1,28 @@
+# On a tag vX.Y.Z matching sbx's VERSION, builds the .deb and publishes a
+# release with it, its checksum and build provenance, notes from the commits
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the tag is sbx's VERSION
+        run: test "${GITHUB_REF_NAME#v}" = "$(make -s version)"
+      - run: make deb
+      - run: sha256sum sbx_*.deb > SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: sbx_*.deb
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes sbx_*.deb SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

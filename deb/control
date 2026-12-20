@@ -1,0 +1,16 @@
+Package: sbx
+Version: @VERSION@
+Architecture: all
+Maintainer: Joseph Coffland <joseph@cauldrondevelopment.com>
+Depends: python3, python3-yaml, python3-seccomp, python3-gi, gir1.2-gtk-3.0,
+ bubblewrap, dbus-daemon, xauth, passt, iproute2, util-linux (>= 2.39),
+ xdg-desktop-portal-gtk, libglib2.0-bin, curl, gpg, gpgv, unzip, xz-utils
+Section: admin
+Priority: optional
+Homepage: https://cauldrondevelopmentllc.github.io/sbx/
+Description: contain untrusted software on Linux
+ sbx runs AI agents, packages from npm or pip, browsers, games, editors and
+ other software you do not fully trust in sandboxes, with bubblewrap.  Each
+ gets only the access it needs: a private home, the directories you choose,
+ the internet but not your local network, and a filtered display.  It needs
+ no root privileges, daemons or container images.

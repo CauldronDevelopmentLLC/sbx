@@ -39,6 +39,8 @@ try: import seccomp
 except ImportError: import pyseccomp as seccomp
 
 
+VERSION = '0.1.0' # See .github/workflows/release.yml
+
 XDG_CONFIG_HOME = os.environ.get('XDG_CONFIG_HOME', '$HOME/.config')
 XDG_DATA_HOME   = os.environ.get('XDG_DATA_HOME', '$HOME/.local/share')
 
@@ -2643,6 +2645,7 @@ sbx is a tool for creating sandboxes in user space.\
 '''
 
 parser = argparse.ArgumentParser(description = desc)
+parser.add_argument('--version', action = 'version', version = VERSION)
 parser.add_argument(
   '--verbose', '-v', action = 'store_true', help = 'enable verbose logging')
 subs = parser.add_subparsers(dest = 'cmd', metavar = '<subcommand>')

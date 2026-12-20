@@ -1,7 +1,7 @@
 # Install
 
-This page installs sbx from its source and prepares the X server, if you use
-X11.
+This page installs sbx, from a release's Debian package or from its source,
+and prepares the X server, if you use X11.
 
 ## Requirements
 
@@ -20,9 +20,26 @@ Other distributions have equivalent packages.  `curl`, `gpg`, `gpgv`, `unzip`
 and `xz-utils` are used by the scripts which install programs for the
 templates shipped with sbx.
 
-## Install sbx
+## Install the Debian package
 
-From a checkout of sbx:
+On Debian 13 or later, or a distribution based on it, download
+`sbx_<version>_all.deb` and `SHA256SUMS` from the latest
+[release](https://github.com/cauldrondevelopmentllc/sbx/releases), check and install it, with its dependencies:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+sudo apt install ./sbx_<version>_all.deb
+```
+
+It installs under `/usr`, as the table below shows for `/usr/local`, and
+creates `/run/sbx`.  `sbx --version` shows the version.  With the GitHub CLI,
+`gh attestation verify sbx_<version>_all.deb --repo
+cauldrondevelopmentllc/sbx` checks that the release's workflow built it.
+`sudo apt remove sbx` removes it.
+
+## Install from source
+
+From a checkout of sbx, with the dependencies above:
 
 ```sh
 sudo make install

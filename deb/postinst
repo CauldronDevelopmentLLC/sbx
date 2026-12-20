@@ -1,0 +1,6 @@
+#!/bin/sh
+# Creates /run/sbx now, systemd does at boot
+set -e
+if [ "$1" = configure ] && command -v systemd-tmpfiles >/dev/null; then
+  systemd-tmpfiles --create sbx.conf
+fi

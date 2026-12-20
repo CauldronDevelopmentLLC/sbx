@@ -69,7 +69,12 @@ See [Security](https://cauldrondevelopmentllc.github.io/sbx/concepts/security.ht
 
 ## Install
 
-On Debian, or the equivalent packages on other distributions:
+Each [release](https://github.com/cauldrondevelopmentllc/sbx/releases) has a Debian package, for Debian 13 or later, which
+brings its dependencies:
+
+    sudo apt install ./sbx_<version>_all.deb
+
+From source, on Debian, or the equivalent packages on other distributions:
 
     sudo apt-get install -y python3 python3-yaml python3-seccomp python3-gi \
       gir1.2-gtk-3.0 bubblewrap dbus-daemon xauth passt iproute2 \
