@@ -77,7 +77,8 @@ On Debian, or the equivalent packages on other distributions:
     sudo make install
 
 ``util-linux`` 2.39 or later is needed.  ``make install`` installs ``sbx``,
-``sbx-portal``, ``sbx-x11`` and ``sbx-ssh-agent`` in ``/usr/local/bin``,
+``sbx-portal``, ``sbx-x11``, ``sbx-broker`` and ``sbx-request`` in
+``/usr/local/bin``,
 templates, including the default rules in ``global``, and images in
 ``/usr/local/lib/sbx`` and bash and fish completions, or under ``$PREFIX``,
 and a ``tmpfiles.d`` entry for ``/run/sbx``, where users without

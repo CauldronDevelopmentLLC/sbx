@@ -201,9 +201,9 @@ X11 applications under Xwayland share one X server, see *X11*.
 ## SSH agent
 
 The ``ssh-agent`` action offers a sandbox the keys it lists from the host's
-ssh-agent, through ``sbx-ssh-agent``.  The sandbox may list and sign with
-those, but not add, remove or lock keys.  It never sees other keys and their
-sign requests are refused without asking.
+ssh-agent, through ``sbx-broker``.  The sandbox may list and sign with those,
+but not add, remove or lock keys.  It never sees other keys and their sign
+requests are refused without asking.
 
 ```yaml
 use: [_ssh]
@@ -212,32 +212,56 @@ rules:
     - ssh-agent: [~/.ssh/github.pub]
 ```
 
-Each signature needs approval in a dialog on the host, which names the
+Each signature needs approval in a dialog, see *Dialogs*, which names the
 sandbox, the key and, if known, the server:
 
-- *Deny* or *Allow once* - This request.  *Deny* also refuses requests waiting
-  for the dialog.
-- *Deny for N min* or *Allow all for N min* - Every key on offer and server,
-  without asking, until the time is up.  N defaults to the last one chosen.
+- *Deny* or *Allow once* - This request.
+- *Deny for N* or *Allow all for N* - Every key on offer and server, without
+  asking, until the time is up.
 
-One dialog is shown at a time and stays until answered, so ssh waits for it.
-Its buttons work only a second after it appears, so a click or key timed by
-the sandbox cannot answer it, and it is hidden from accessibility.  With
-``x11: trusted`` the sandbox could answer it, so signing is refused, as it is
-without a display.  Any sandbox with X11 access can still draw over it, see
-*X11*, so on X11 its text is only as trustworthy as those sandboxes.
 The server is named only if the host's agent verified the session it is for
 and its key is in ``known_hosts``, not hashed.  An approved signature lets the
-sandbox log in and do anything the key allows on that server.  Each container
-and run has its own agent and approval.  Servers must be reachable, see
-*Network*.  ``ssh-agent.log`` is in ``$XDG_RUNTIME_DIR/sbx/<sandbox>/``.
+sandbox log in and do anything the key allows on that server.  Servers must
+be reachable, see *Network*.
+
+## Requests
+
+With the ``request`` action, a sandbox may ask for more access, e.g. a path or
+a port, within the limits it gives, see
+[Grants](configuration.md#grants).  Requests beyond them, or for what is never
+granted, are refused without asking.  Others need approval in a dialog, see
+*Dialogs*, which shows what was checked, e.g. the resolved path, read-only or
+read-write, and last, as the sandbox's, its reason:
+
+- *Deny* or *Allow permanently* - This request.
+- *Deny for N* - Every request, without asking, until the time is up.
+- *Allow for N* - This request, the grant expiring then.
+
+A grant is added to the sandbox's grants file and applies from its next
+start.  A request granted before is granted without asking.  Granting is the
+user's decision: read-write access to a directory whose files the host
+executes or trusts, e.g. a project's build scripts or git hooks, lets the
+sandbox run code outside it.  ``sbx grant list`` shows what was granted.
+
+## Dialogs
+
+``sbx-broker`` runs one per run of a sandbox or container, outside it, and
+asks on the host's display.  One dialog is shown at a time and stays until
+answered, so the request waits for it.  N defaults to the last one chosen.
+*Deny* also refuses requests waiting for the dialog.  Its buttons work only a
+second after it appears, so a click or key timed by the sandbox cannot answer
+it, and it is hidden from accessibility.  With ``x11: trusted`` the sandbox
+could answer it, so everything is refused, as it is without a display.  Any
+sandbox with X11 access can still draw over it, see *X11*, so on X11 its text
+is only as trustworthy as those sandboxes.  ``broker.log`` is in
+``$XDG_RUNTIME_DIR/sbx/<sandbox>/``.
 
 ## Limitations
 
 - Files a sandbox writes are untrusted wherever else they are used.
 - Sandboxes share the host's kernel.  A kernel or driver bug can be a way
   out, see also ``userns`` and ``gpu``.
-- ``sbx-x11``, ``sbx-portal`` and ``sbx-ssh-agent`` run on the host,
+- ``sbx-x11``, ``sbx-portal`` and ``sbx-broker`` run on the host,
   unsandboxed, and parse requests from sandboxes.
 - The network is filtered by address, not hostname.  A VPN which routes
   public addresses is reachable.

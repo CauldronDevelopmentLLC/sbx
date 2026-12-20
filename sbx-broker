@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+'''
+Broker for an sbx sandbox: the host's ssh-agent and requests for more access,
+each approved by the user in a dialog on the host.
+
+ssh-agent: sandboxed clients connect here rather than to the host's agent.
+They may list and sign with the keys given, by fingerprint, but not add,
+remove or lock keys or use other extensions.  Other keys are neither listed
+nor used.  Signing asks: deny, allow once, or allow or deny all for some time,
+which covers every key and server.  The server is named if the host's agent
+verified the client's session-bind, the request is for that session and the
+server's key is in known_hosts.
+
+Requests: one JSON object per line, an action as in a grants file with an
+optional "reason", e.g. {"bind": {"path": "~/data"}, "reason": "..."}, each
+answered with {"granted": true, "expires": <time or null>} or {"granted":
+false, "error": <why>}.  {"limits": null} is answered with the sandbox's
+"request" limits.  Requests beyond them, or for what is never granted, are
+refused without asking, see sbx's check_grant().  The dialog offers deny,
+allow permanently, or allow or deny for some time, the latter for every
+request.  A grant is added to the sandbox's grants file and applies at its
+next start.  Granted again, it is not asked for.
+
+One dialog is shown at a time, other requests wait for its answer.  A plain
+deny also refuses those waiting.  The dialog's buttons work only after
+BUTTON_DELAY, so a click or key the sandbox timed, e.g. with a pointer warp,
+cannot answer it, and it is hidden from accessibility, which a sandbox may
+reach.  Without a display, or with --refuse, everything is refused.
+Tests: tests/sbx-ssh, tests/sbx-grants.
+'''
+
+import os
+import json
+import time
+import base64
+import socket
+import struct
+import argparse
+import datetime
+import threading
+import importlib.util
+import importlib.machinery
+import gi
+gi.require_version('Gtk', '3.0')
+os.environ['NO_AT_BRIDGE'] = '1' # Before Gtk's import, which initializes it
+from gi.repository import Gtk, GLib
+
+
+def load_sbx():
+  '''sbx, for its grant checks and files.'''
+  path   = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'sbx')
+  loader = importlib.machinery.SourceFileLoader('sbx', path)
+  module = importlib.util.module_from_spec(
+    importlib.util.spec_from_loader('sbx', loader))
+  loader.exec_module(module)
+  return module
+
+sbx = load_sbx()
+
+
+# Agent protocol, see draft-ietf-sshm-ssh-agent
+FAILURE, SUCCESS, REQUEST_IDENTITIES, IDENTITIES_ANSWER, SIGN_REQUEST, \
+  EXTENSION = 5, 6, 11, 12, 13, 27
+SESSION_BIND = b'session-bind@openssh.com'
+MAX_MSG      = 256 * 1024 # As OpenSSH's agent
+
+MAX_REQUEST  = 4096 # Bytes, a JSON line
+MAX_REASON   = 500  # Characters shown
+
+# Dialog answers
+DENY_FOR, DENY, ALLOW, ALLOW_FOR = 1, 2, 3, 4
+UNITS        = {'minutes': 60, 'hours': 3600, 'days': 86400}
+BUTTON_DELAY = 1000 # ms after the dialog is mapped
+
+
+def known_host(key):
+  '''The names known_hosts gives the server key, hashed entries excepted.'''
+  for path in (os.path.expanduser('~/.ssh/known_hosts'),
+               '/etc/ssh/ssh_known_hosts'):
+    try:
+      with open(path) as f:
+        for line in f:
+          fields = line.split()
+          if len(fields) < 3 or fields[0][0] in '#|@': continue
+          try:
+            if base64.b64decode(fields[2]) == key: return fields[0]
+          except ValueError: pass
+    except OSError: pass
+
+
+class Reader:
+  def __init__(self, data, pos = 1): self.data, self.pos = data, pos
+
+
+  def uint32(self):
+    value, = struct.unpack_from('>I', self.data, self.pos)
+    self.pos += 4
+    return value
+
+
+  def string(self):
+    n = self.uint32()
+    if len(self.data) < self.pos + n: raise ValueError('Short message')
+    self.pos += n
+    return self.data[self.pos - n:self.pos]
+
+
+def recv_exact(sock, n):
+  data = b''
+  while len(data) < n:
+    chunk = sock.recv(n - len(data))
+    if not chunk: raise EOFError('Connection closed')
+    data += chunk
+  return data
+
+
+def recv_msg(sock):
+  '''A message, None on EOF.'''
+  try: n, = struct.unpack('>I', recv_exact(sock, 4))
+  except EOFError: return
+  if not 0 < n <= MAX_MSG: raise ValueError(f'Bad message length {n}')
+  return recv_exact(sock, n)
+
+
+def send_msg(sock, msg): sock.sendall(struct.pack('>I', len(msg)) + msg)
+def string(data): return struct.pack('>I', len(data)) + data
+def refused(error): return {'granted': False, 'error': error}
+
+
+class Broker:
+  '''The dialog and the answers which last, by kind of request.'''
+  def __init__(self, name, refuse, verbose):
+    self.name, self.refuse, self.verbose = name, refuse, verbose
+    self.lock        = threading.Lock() # One dialog at a time
+    self.duration    = 10, 'minutes' # The last chosen
+    self.deny_until  = {}
+    self.denied      = {} # When a plain deny refused those waiting
+    self.allow_until = {}
+
+
+  def log(self, msg):
+    if self.verbose: print(msg, flush = True)
+
+
+  def decide(self, kind, title, text, allow, allow_for, allow_all = False):
+    '''The answer, asked unless an earlier "for" answer of this kind holds,
+    and its seconds.  With allow_all, ALLOW_FOR holds for later requests.'''
+    start = time.monotonic()
+
+    with self.lock:
+      now = time.monotonic()
+      if now < self.deny_until.get(kind, 0) or \
+         start < self.denied.get(kind, 0): return DENY, 0
+      if now < self.allow_until.get(kind, 0): return ALLOW_FOR, 0
+
+      answer, n, unit = self.ask(title, text, allow, allow_for)
+      self.log(f'Answer {answer}, {n} {unit}')
+
+      now, seconds = time.monotonic(), n * UNITS[unit]
+      if answer in (DENY_FOR, ALLOW_FOR): self.duration = n, unit
+      if answer == ALLOW_FOR and allow_all:
+        self.allow_until[kind] = now + seconds
+      elif answer == DENY_FOR: self.deny_until[kind] = now + seconds
+      elif answer == DENY: self.denied[kind] = now
+      return answer, seconds
+
+
+  def ask(self, *args):
+    '''Show the dialog in the main loop and wait for its answer.'''
+    done, answer = threading.Event(), []
+    GLib.idle_add(self.dialog, *args,
+                  lambda *a: (answer.extend(a), done.set()))
+    done.wait()
+    return answer
+
+
+  def dialog(self, title, text, allow, allow_for, reply):
+    dialog = Gtk.Dialog(title = title)
+    dialog.set_keep_above(True)
+    dialog.set_position(Gtk.WindowPosition.CENTER)
+
+    spin = Gtk.SpinButton.new_with_range(1, 999, 1)
+    spin.set_value(self.duration[0])
+    units = Gtk.ComboBoxText()
+    for unit in UNITS: units.append(unit, unit)
+    units.set_active_id(self.duration[1])
+    row = Gtk.Box(spacing = 6)
+    for widget in (Gtk.Label(label = 'For:'), spin, units): row.add(widget)
+
+    label = Gtk.Label(label = text, xalign = 0) # Not markup
+    label.set_line_wrap(True)
+    label.set_max_width_chars(60)
+    box = dialog.get_content_area()
+    box.set_spacing(12)
+    box.set_border_width(12)
+    box.add(label)
+    box.add(row)
+
+    deny_for     = dialog.add_button('', DENY_FOR)
+    dialog.add_button('Deny', DENY)
+    dialog.add_button(allow, ALLOW)
+    allow_for_bt = dialog.add_button('', ALLOW_FOR)
+    dialog.set_default_response(DENY)
+
+    def sensitive(on):
+      for answer in (DENY_FOR, DENY, ALLOW, ALLOW_FOR):
+        dialog.set_response_sensitive(answer, on)
+    sensitive(False)
+    def mapped(*_): GLib.timeout_add(BUTTON_DELAY, sensitive, True)
+    dialog.connect('map-event', mapped)
+
+    def duration():
+      spin.update() # Typed but not yet applied
+      return spin.get_value_as_int(), units.get_active_id()
+
+    def relabel(*_):
+      n, unit = duration()
+      unit = unit[:-1] if n == 1 else unit
+      deny_for.set_label(f'Deny for {n} {unit}')
+      allow_for_bt.set_label(f'{allow_for} {n} {unit}')
+
+    def respond(dialog, answer):
+      n, unit = duration()
+      dialog.destroy()
+      reply(answer if answer in (DENY_FOR, ALLOW, ALLOW_FOR) else DENY, n,
+            unit)
+
+    spin.connect('value-changed', relabel)
+    units.connect('changed', relabel)
+    relabel()
+    dialog.connect('response', respond)
+    dialog.show_all()
+
+
+class Agent:
+  '''The host's ssh-agent, offering only keys, see the module.'''
+  def __init__(self, broker, agent, keys):
+    self.broker, self.agent = broker, agent
+    self.keys     = keys # Fingerprints on offer
+    self.missing  = set(keys) # Not yet seen in the host agent
+    self.comments = {} # Key blob -> comment
+
+
+  def serve(self, client):
+    with client, socket.socket(socket.AF_UNIX) as agent:
+      try:
+        agent.connect(self.agent)
+        session = host = None
+
+        while (msg := recv_msg(client)) is not None:
+          kind, reply = msg[0], bytes([FAILURE])
+
+          if kind == REQUEST_IDENTITIES:
+            reply = self.call(agent, msg)
+            if reply[0] == IDENTITIES_ANSWER: reply = self.offered(reply)
+
+          elif kind == SIGN_REQUEST:
+            r = Reader(msg)
+            key, data = r.string(), r.string()
+            # Userauth data starts with the session ID
+            bound = session is not None and Reader(data, 0).string() == session
+            if sbx.fingerprint(key) not in self.keys:
+              print(f'Refused {sbx.fingerprint(key)}, not on offer', flush = True)
+            elif self.approve(key, host if bound else None):
+              reply = self.call(agent, msg)
+
+          elif kind == EXTENSION and Reader(msg).string() == SESSION_BIND:
+            reply = self.call(agent, msg)
+            if reply[0] == SUCCESS: # The agent checked the server's signature
+              r = Reader(msg)
+              r.string()
+              host, session = r.string(), r.string()
+
+          else: self.broker.log(f'Refused message type {kind}')
+
+          send_msg(client, reply)
+
+      except (OSError, EOFError, ValueError, struct.error) as e:
+        self.broker.log(f'Client: {e}')
+
+
+  def offered(self, reply):
+    '''The host agent's answer with only the keys on offer.'''
+    r, keys = Reader(reply), []
+    for _ in range(r.uint32()):
+      key, comment = r.string(), r.string()
+      if sbx.fingerprint(key) not in self.keys: continue
+      self.comments[key] = comment.decode(errors = 'replace')
+      self.missing.discard(sbx.fingerprint(key))
+      keys.append(string(key) + string(comment))
+
+    for key in sorted(self.missing):
+      print(f'Key {key} is not in the host agent', flush = True)
+    self.missing.clear() # Reported once
+
+    return bytes([IDENTITIES_ANSWER]) + struct.pack('>I', len(keys)) + \
+      b''.join(keys)
+
+
+  def call(self, agent, msg):
+    send_msg(agent, msg)
+    reply = recv_msg(agent)
+    if not reply: raise OSError('Host agent closed the connection')
+    return reply
+
+
+  def approve(self, key, host):
+    if self.broker.refuse:
+      print(f'Signing refused: {self.broker.refuse}', flush = True)
+      return False
+
+    text = f'Sandbox "{self.broker.name}" wants to use SSH key'
+    comment = self.comments.get(key)
+    if comment: text += f' "{comment}"'
+    text += f'\n{sbx.fingerprint(key)}'
+    if host is not None:
+      text += '\nfor ' + (known_host(host) or
+                          f'a server with key {sbx.fingerprint(host)}')
+
+    answer, _ = self.broker.decide('ssh', 'sbx: SSH key use', text,
+                                   'Allow once', 'Allow all for', True)
+    return answer in (ALLOW, ALLOW_FOR)
+
+
+class Requests:
+  '''Requests for grants, see the module.'''
+  def __init__(self, broker, limits):
+    self.broker = broker
+    self.sbx    = sbx.SBX(argparse.Namespace(name = broker.name,
+                                             verbose = broker.verbose))
+    self.sbx.requests = {name: set(l) for name, l in limits.items()}
+    self.path   = self.sbx.grants_file(broker.name)
+
+
+  def serve(self, client):
+    with client, client.makefile('rwb') as f:
+      try:
+        while line := f.readline(MAX_REQUEST + 1):
+          if MAX_REQUEST < len(line): raise ValueError('Request too long')
+          try: reply = self.request(json.loads(line))
+          except (ValueError, sbx.SBError) as e:
+            reply = refused(f'Invalid request: {e}')
+          f.write(json.dumps(reply, default = str).encode() + b'\n')
+          f.flush()
+      except (OSError, ValueError) as e: self.broker.log(f'Client: {e}')
+
+
+  def request(self, req):
+    if not isinstance(req, dict): raise ValueError('not an object')
+    if req.keys() == {'limits'}:
+      return {'limits': {n: sorted(l) for n, l in self.sbx.requests.items()}}
+
+    reason = req.pop('reason', '')
+    if not isinstance(reason, str) or len(req) != 1:
+      raise ValueError('one action and an optional "reason" string')
+    reason = ''.join(c if c.isprintable() else ' ' for c in reason)
+    reason = reason.strip()[:MAX_REASON]
+
+    (name, params), = req.items()
+    try: params = self.sbx.check_grant(name, params)
+    except sbx.SBError as e: return refused(str(e))
+    if name == 'bind': del params['dst'] # Bound at the resolved path
+
+    now = datetime.datetime.now().replace(microsecond = 0)
+    for grant in self.grants(now):
+      if sbx.grant_action(grant) == (name, params):
+        return {'granted': True, 'expires': sbx.grant_expires(grant)}
+
+    if self.broker.refuse: return refused(self.broker.refuse)
+    answer, seconds = self.broker.decide(
+      'request', 'sbx: access request', self.describe(name, params, reason),
+      'Allow permanently', 'Allow for')
+    if answer not in (ALLOW, ALLOW_FOR): return refused('Denied')
+
+    grant = {name: params, 'granted': now}
+    if answer == ALLOW_FOR:
+      grant['expires'] = now + datetime.timedelta(seconds = seconds)
+    if reason: grant['reason'] = reason
+    with self.sbx.grants_lock():
+      sbx.write_grants(self.path, self.grants(now) + [grant])
+    return {'granted': True, 'expires': grant.get('expires')}
+
+
+  def grants(self, now):
+    '''Those not expired.'''
+    return [g for g in sbx.read_grants(self.path)
+            if now < (sbx.grant_expires(g) or datetime.datetime.max)]
+
+
+  def describe(self, name, params, reason):
+    if name == 'bind':
+      path = params['path']
+      what = f'the device {path}' if params.get('dev') else \
+        ('read-write' if params.get('read-write') else 'read-only') + \
+        f' access to {path}'
+    elif name == 'allow-net': what = f'network access to {params}'
+    elif name == 'listen-port':
+      what = f"its port {params} on the host's 127.0.0.1"
+    else: what = f"the host's port {params} on its localhost"
+
+    text = f'Sandbox "{self.broker.name}" asks for {what}, from its next start.'
+    return text + (f'\n\nIt says: {reason}' if reason else '')
+
+
+def listen(path, serve):
+  server = socket.socket(socket.AF_UNIX)
+  server.bind(path)
+  server.listen()
+
+  def accept():
+    while True:
+      client, _ = server.accept()
+      threading.Thread(target = serve, args = (client,), daemon = True).start()
+
+  threading.Thread(target = accept, daemon = True).start()
+
+
+def main():
+  parser = argparse.ArgumentParser(description = 'Broker for a sandbox.')
+  parser.add_argument('name', help = 'the sandbox, shown in dialogs')
+  parser.add_argument('--ssh-agent', help = 'ssh-agent socket path to listen on')
+  parser.add_argument('--agent', help = "the host agent's socket")
+  parser.add_argument('--key', action = 'append', default = [],
+                      help = 'fingerprint of a key on offer')
+  parser.add_argument('--sbx-request', help = 'request socket path to listen on')
+  parser.add_argument('--requests', type = json.loads, default = {},
+                      help = '"request" limits, as JSON')
+  parser.add_argument('--ready-fd', type = int, required = True,
+                      help = 'fd to write to when ready')
+  parser.add_argument('--exit-fd', type = int, required = True,
+                      help = 'exit on EOF')
+  parser.add_argument('--refuse', help = 'refuse everything, for this reason')
+  parser.add_argument('--verbose', action = 'store_true')
+  args = parser.parse_args()
+
+  refuse = args.refuse or (None if Gtk.init_check()[0] else 'No display')
+  broker = Broker(args.name, refuse, args.verbose)
+
+  os.umask(0o077)
+  if args.ssh_agent:
+    listen(args.ssh_agent, Agent(broker, args.agent, set(args.key)).serve)
+  if args.sbx_request:
+    listen(args.sbx_request, Requests(broker, args.requests).serve)
+  os.write(args.ready_fd, b'x')
+  os.close(args.ready_fd)
+
+  loop = GLib.MainLoop()
+  GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, args.exit_fd,
+                        GLib.IOCondition.IN | GLib.IOCondition.HUP,
+                        lambda *_: loop.quit())
+  loop.run()
+
+
+if __name__ == '__main__': main()

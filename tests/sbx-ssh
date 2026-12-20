@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 '''Tests of sbx's "ssh-agent" action: the keys it lists from the host's
-ssh-agent, through sbx-ssh-agent.  The approval dialog is not tested.'''
+ssh-agent, through sbx-broker.  The approval dialog is not tested.'''
 
 import os, sys, json, time, shutil, subprocess, tempfile
 
@@ -68,7 +68,7 @@ try:
   r = run('true', [f'{tmp}/missing.pub'])
   check('a missing public key is an error', r.returncode == 1 and 'Cannot read public key' in r.stderr, r.stderr)
 
-  def helper(): return subprocess.run(['pgrep', '-f', f'sbx-ssh-agent {NAME} '], capture_output = True).stdout
+  def helper(): return subprocess.run(['pgrep', '-f', f'sbx-broker {NAME} '], capture_output = True).stdout
   for _ in range(100):
     if not helper(): break
     time.sleep(0.05)

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 '''Tests of grants: the grants file applied at start within the "request"
-limits, and sbx grant.'''
+limits, sbx grant, and requests to sbx-broker.  The dialog is not tested.'''
 
-import os, sys, json, subprocess, tempfile
+import os, sys, json, shutil, subprocess, tempfile
 
 SBX  = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sbx')
+REQ  = 'python3 /tmp/sbx-request'
 NAME = 'sbx-grants-test'
 
 tmp = tempfile.mkdtemp(prefix = 'sbx-grants-')
@@ -27,18 +28,21 @@ def check(name, ok, detail = ''):
 def sbx(*args, env = {}):
   return subprocess.run([SBX, *args], capture_output = True, text = True, timeout = 60, env = {**os.environ, **env})
 
-def config(script, **keys):
-  request = {'bind': ['~/allowed'], 'bind-rw': ['~/allowed/rw'], 'dev': ['/dev/net/*'],
-             'allow-net': ['10.0.0.0/8'], 'listen-port': ['3000-3999']}
+def config(script, request = True):
+  limits = {'bind': ['~/allowed'], 'bind-rw': ['~/allowed/rw'], 'dev': ['/dev/net/*'],
+            'allow-net': ['10.0.0.0/8'], 'listen-port': ['3000-3999']}
+  client = {'bind': {'path': f'{os.path.dirname(SBX)}/sbx-request', 'dst': '/tmp/sbx-request'}}
+  os.makedirs(os.path.dirname(CONFIG), exist_ok = True)
   with open(CONFIG, 'w') as f: # YAML
     json.dump({'imports': ['global'], 'use': ['common', '_request'], 'command': ['bash', '-c', script],
-               'rules': {'_request': [{'request': request}]}, **keys}, f)
+               'rules': {'_request': [client] + ([{'request': limits}] if request else [])}}, f)
 
 def grants(name, *items):
   path = f'{GRANTS}/{name}.yml'
   os.makedirs(os.path.dirname(path), exist_ok = True)
   with open(path, 'w') as f: json.dump({'grants': list(items)}, f) # YAML
 
+procs = []
 try:
   config(f'cat {tmp}/allowed/x; touch {tmp}/allowed/w 2>/dev/null || echo ro; touch {tmp}/allowed/rw/w && echo rw; '
          f'cat {tmp}/other/x {tmp}/.ssh/x 2>/dev/null || echo hidden; test -c /dev/net/tun && echo dev')
@@ -67,7 +71,7 @@ try:
   check('never granted paths are skipped', f'"{tmp}/.ssh" is never granted' in err and
         f'"{tmp}" is never granted' in err, err)
   check('read-write needs bind-rw', f'"{tmp}/allowed" is not in a path "request" allows read-write' in err, err)
-  check('expired grants are skipped silently', err.count('WARNING') == 9, err)
+  check('expired grants are skipped silently', err.count('WARNING: Grant') == 9, err)
   if os.path.exists('/dev/net/tun'): check('a granted device', 'dev' in out, r)
   check('devices outside "request" are skipped', '"/dev/tty1" is never granted' in err, err)
   check('networks outside "request" are skipped', '"192.168.1.1" is not in a network' in err and '10.1.2.3' not in err, err)
@@ -107,7 +111,37 @@ try:
   r = sbx('grant', 'list')
   check('an invalid grants file', r.returncode == 1 and 'a list of one action each' in r.stderr, r.stderr)
 
+  # Requests to sbx-broker
+  if not os.environ.get('DISPLAY'):
+    if not shutil.which('Xvfb'): sys.exit('SKIP no DISPLAY and no Xvfb')
+    procs.append(subprocess.Popen(['Xvfb', ':98'], stderr = subprocess.DEVNULL))
+    os.environ['DISPLAY'] = ':98'
+  grants(NAME, {'bind': {'path': f'{tmp}/allowed/rw', 'read-write': True}})
+  invalid = ('python3 -c "import os, socket; s = socket.socket(socket.AF_UNIX); s.connect(os.environ[\'SBX_REQUEST\']); '
+             's.sendall(b\'[1\\n\'); print(s.recv(200).decode())"')
+  config(f'{REQ} limits; {REQ} bind {tmp}/other; echo "outside $?"; {REQ} bind {tmp}/.ssh; echo "never $?"; '
+         f'{REQ} -r why bind -w {tmp}/allowed/rw; echo "granted $?"; timeout 2 {REQ} bind {tmp}/allowed; echo "asks $?"; '
+         f'{invalid}')
+  r = sbx('run', NAME)
+  check('limits', f'"{tmp}/allowed/rw"' in r.stdout and '"3000-3999"' in r.stdout, r.stdout)
+  check('a request beyond the limits is refused', 'outside 1' in r.stdout and
+        f'Refused: "{tmp}/other" is not in a path' in r.stderr, r)
+  check('a request never granted is refused', 'never 1' in r.stdout and f'"{tmp}/.ssh" is never granted' in r.stderr, r)
+  check('a request granted before is granted', 'Granted, from the next start\ngranted 0' in r.stdout, r)
+  check('a request waits for the dialog', 'asks 124' in r.stdout, r)
+  check('an invalid request', 'Invalid request' in r.stdout, r.stdout)
+
+  config(f'{REQ} bind {tmp}/allowed; echo "asks $?"')
+  r = sbx('run', NAME, env = {'DISPLAY': '', 'WAYLAND_DISPLAY': ''})
+  check('without a display requests are refused', 'asks 1' in r.stdout and 'Refused: No display' in r.stderr and
+        'WARNING: No display' in r.stderr, r)
+
+  config(f'printenv SBX_REQUEST || echo unset; {REQ} limits; echo "client $?"', request = False)
+  r = sbx('run', NAME)
+  check('no request socket without "request"', 'unset\nclient 2' in r.stdout and 'may not ask' in r.stderr, r)
+
 finally:
+  for p in procs: p.terminate()
   subprocess.run(['rm', '-rf', tmp])
 
 sys.exit(1 if fails else 0)

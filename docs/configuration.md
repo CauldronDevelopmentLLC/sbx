@@ -289,6 +289,22 @@ sbx grant edit <sandbox>
 
 ``sbx rename`` and ``sbx delete`` move or delete a sandbox's grants.
 
+A sandbox with ``request`` can ask for grants itself, the user approving each
+in a dialog, see [Requests](security.md#requests).  In the sandbox:
+
+```sh
+sbx-request limits                      # What it may ask for
+sbx-request -r "<why>" bind [-w] <path> # -w for read-write
+sbx-request dev <device>
+sbx-request allow-net <net>
+sbx-request host-port <ports>
+sbx-request listen-port <ports>
+```
+
+``sbx-request`` exits with 0 if granted, 1 if refused.  It needs the host's
+``/usr/local/bin``, or speak its protocol on the socket in ``$SBX_REQUEST``,
+see ``sbx-broker``.
+
 # Actions
 
 ### ``allow-net: <net> | [<net>...]``
@@ -430,7 +446,7 @@ sbx's environment.  Connections to the proxies are allowed, see
 
 ### ``ssh-agent: <key> | [<key>...]``
 Offer these keys of the host's ssh-agent to the sandbox, at
-``$XDG_RUNTIME_DIR/ssh-agent``, through ``sbx-ssh-agent``, see [SSH
+``$XDG_RUNTIME_DIR/ssh-agent``, through ``sbx-broker``, see [SSH
 agent](security.md#ssh-agent).  A key is a host path to its public key, e.g.
 ``~/.ssh/github.pub``, or its fingerprint, e.g. ``SHA256:…`` from ``ssh-add
 -l``.  Rules add to the keys.  Skipped with a warning without

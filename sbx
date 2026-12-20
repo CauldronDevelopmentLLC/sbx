@@ -112,6 +112,13 @@ def inside(path, root):
   return path == root or path.startswith(root.rstrip('/') + '/')
 
 
+def parse_request(name, limit):
+  '''A "request" limit, see SBX.check_grant().'''
+  if name == 'allow-net': return parse_allow_net(limit)
+  if name in ('host-port', 'listen-port'): return port_range(parse_ports(limit))
+  return limit if name == 'dev' else os.path.realpath(limit)
+
+
 def read_grants(path):
   '''A grants file's grants, each an action with GRANT_KEYS.'''
   try:
@@ -869,15 +876,11 @@ class SBX:
       raise SBError(f'"request" requires a dict of {", ".join(REQUESTS)}')
 
     for name, limits in params.items():
-      if not isinstance(limits, list): limits = [limits]
-      parse = {'allow-net': parse_allow_net, 'dev': os.path.expanduser,
-               'host-port': lambda l: port_range(parse_ports(l)),
-               'listen-port': lambda l: port_range(parse_ports(l))}.get(
-                 name, lambda l: os.path.realpath(os.path.expanduser(l)))
-      try:
-        self.requests.setdefault(name, set()).update(
-          parse(self.expand(limit)) for limit in limits)
-      except ValueError as e: raise SBError(f'"request": {e}')
+      for limit in limits if isinstance(limits, list) else [limits]:
+        limit = self.expand_path(limit)
+        try: parse_request(name, limit)
+        except ValueError as e: raise SBError(f'"request": {e}')
+        self.requests.setdefault(name, set()).add(limit)
 
 
   def never_granted(self, path):
@@ -895,7 +898,8 @@ class SBX:
   def check_grant(self, name, params):
     '''A grant's action parameters, a bind's path resolved, if allowed by
     "request" and not NEVER_GRANTED.'''
-    limits = lambda key: self.requests.get(key, set())
+    limits = lambda key: [parse_request(key, l)
+                          for l in self.requests.get(key, ())]
 
     if name == 'bind':
       if not isinstance(params, dict) or 'path' not in params or \
@@ -914,7 +918,7 @@ class SBX:
 
       else:
         rw    = params.get('read-write')
-        roots = limits('bind-rw') | (set() if rw else limits('bind'))
+        roots = limits('bind-rw') + ([] if rw else limits('bind'))
         if not any(inside(path, root) for root in roots):
           raise SBError(f'"{path}" is not in a path "request" allows' +
                         (' read-write' if rw else ''))
@@ -1172,35 +1176,41 @@ class SBX:
                           '--setenv', 'DISPLAY', f':{num}'))
 
 
-  def setup_ssh_agent(self):
-    '''The host's ssh-agent through sbx-ssh-agent, which offers only the
-    keys given and asks before signing.'''
-    if not self.ssh_keys: return
-
-    agent = os.environ.get('SSH_AUTH_SOCK')
-    if not agent:
+  def setup_broker(self):
+    '''sbx-broker, for the host's ssh-agent, offering only the keys given,
+    and for requests, see action_request().  It asks in a dialog.'''
+    agent, args = os.environ.get('SSH_AUTH_SOCK'), []
+    if self.ssh_keys and not agent:
       print('WARNING: No SSH_AUTH_SOCK, "ssh-agent" skipped', file = sys.stderr)
-      return
+    socks = {'ssh-agent': 'SSH_AUTH_SOCK'} if self.ssh_keys and agent else {}
+    if self.requests: socks['sbx-request'] = 'SBX_REQUEST'
+    if not socks: return
+
     refuse = None
     if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
       refuse = 'No display'
     elif self.x11 == 'trusted': # XTEST etc. could answer the dialog
       refuse = '"x11: trusted" could answer the dialog'
     if refuse:
-      print(f'WARNING: {refuse}, "ssh-agent" refuses signing', file = sys.stderr)
+      print(f'WARNING: {refuse}, "ssh-agent" and "request" are refused',
+            file = sys.stderr)
+      args.append(f'--refuse={refuse}')
 
-    dir  = f'{self.runtime_dir}/sbx/{self.args.name}'
-    sock = f'{self.state}/ssh-agent' # Removed with the state on exit
-    dst  = f'{self.runtime_dir}/ssh-agent'
+    # Sockets in the state, removed with it on exit
     os.makedirs(self.state, mode = 0o700, exist_ok = True)
+    for name, env in socks.items():
+      sock, dst = f'{self.state}/{name}', f'{self.runtime_dir}/{name}'
+      args.append(f'--{name}={sock}')
+      self.cmd_args.extend(('--bind', sock, dst, '--setenv', env, dst))
 
-    args = [f'--key={key}' for key in sorted(self.ssh_keys)]
-    if refuse: args.append(f'--refuse={refuse}')
-    self.start_helper('sbx-ssh-agent', [self.args.name, agent, sock,
-                                        f'--exit-fd={self.sync_r}'] + args,
-                      f'{dir}/ssh-agent.log', [self.sync_r])
-    self.cmd_args.extend(
-      ('--bind', sock, dst, '--setenv', 'SSH_AUTH_SOCK', dst))
+    if 'ssh-agent' in socks:
+      args += [f'--agent={agent}'] + [f'--key={k}' for k in sorted(self.ssh_keys)]
+    if self.requests: args.append('--requests=' + json.dumps(
+      {name: sorted(limits) for name, limits in self.requests.items()}))
+
+    self.start_helper('sbx-broker', [self.args.name, f'--exit-fd={self.sync_r}']
+                      + args, f'{self.runtime_dir}/sbx/{self.args.name}/'
+                      'broker.log', [self.sync_r])
 
 
   def watch_sandbox(self):
@@ -1943,7 +1953,7 @@ class SBX:
     self.setup_seccomp()
     self.sync_r, self.sync_w = os.pipe() # See watch_sandbox()
     self.setup_portal()
-    self.setup_ssh_agent()
+    self.setup_broker()
     self.setup_x11() # Last, so errors above don't leave a cookie unrevoked
     self.watch_sandbox()
     self.setup_net() # Configured before bwrap starts
@@ -2577,15 +2587,16 @@ ent_parser.add_argument('command', nargs = '*', help = 'command and ' +
 
 subs.add_parser('help', help = 'show this help message and exit')
 
-args = parser.parse_args()
+if __name__ == '__main__': # Else imported, e.g. by sbx-broker
+  args = parser.parse_args()
 
-if args.cmd is None or args.cmd == 'help':
-  parser.print_help()
-  sys.exit(1)
+  if args.cmd is None or args.cmd == 'help':
+    parser.print_help()
+    sys.exit(1)
 
-try:
-  SBX(args).exec()
+  try:
+    SBX(args).exec()
 
-except SBError as e:
-  print(f'ERROR: {str(e)}.', file = sys.stderr)
-  sys.exit(1)
+  except SBError as e:
+    print(f'ERROR: {str(e)}.', file = sys.stderr)
+    sys.exit(1)
