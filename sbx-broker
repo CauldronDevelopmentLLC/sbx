@@ -18,8 +18,13 @@ false, "error": <why>}.  {"limits": null} is answered with the sandbox's
 "request" limits.  Requests beyond them, or for what is never granted, are
 refused without asking, see sbx's check_grant().  The dialog offers deny,
 allow permanently, or allow or deny for some time, the latter for every
-request.  A grant is added to the sandbox's grants file and applies at its
-next start.  Granted again, it is not asked for.
+request.  A grant is added to the sandbox's grants file.  Granted again, it
+is not asked for.
+
+The grants file is the truth: binds, of paths and devices, are mounted and
+unmounted in the running sandbox to match it, when a request is granted and
+when the file changes or a grant expires, checked every TICK.  E.g. sbx grant
+revoke unmounts.  Other grants apply at the sandbox's next start.
 
 One dialog is shown at a time, other requests wait for its answer.  A plain
 deny also refuses those waiting.  The dialog's buttons work only after
@@ -66,6 +71,7 @@ MAX_MSG      = 256 * 1024 # As OpenSSH's agent
 
 MAX_REQUEST  = 4096 # Bytes, a JSON line
 MAX_REASON   = 500  # Characters shown
+TICK         = 2    # Seconds between checks of the grants file
 
 # Dialog answers
 DENY_FOR, DENY, ALLOW, ALLOW_FOR = 1, 2, 3, 4
@@ -125,6 +131,10 @@ def recv_msg(sock):
 def send_msg(sock, msg): sock.sendall(struct.pack('>I', len(msg)) + msg)
 def string(data): return struct.pack('>I', len(data)) + data
 def refused(error): return {'granted': False, 'error': error}
+
+
+def children(pid):
+  with open(f'/proc/{pid}/task/{pid}/children') as f: return f.read().split()
 
 
 class Broker:
@@ -330,6 +340,12 @@ class Requests:
                                              verbose = broker.verbose))
     self.sbx.requests = {name: set(l) for name, l in limits.items()}
     self.path   = self.sbx.grants_file(broker.name)
+    self.bwrap  = None # PID, see sandbox()
+    self.mounts = threading.Lock()
+    self.failed = set() # Binds not mounted, until the file changes
+    self.stat   = None # The file's, when last reconciled
+    # Bound by bwrap at start, as (path, created)
+    self.live   = {key: (p['path'], False) for key, p in self.binds().items()}
 
 
   def serve(self, client):
@@ -364,7 +380,8 @@ class Requests:
     now = datetime.datetime.now().replace(microsecond = 0)
     for grant in self.grants(now):
       if sbx.grant_action(grant) == (name, params):
-        return {'granted': True, 'expires': sbx.grant_expires(grant)}
+        return {'granted': True, 'expires': sbx.grant_expires(grant),
+                'live': self.key(params) in self.live}
 
     if self.broker.refuse: return refused(self.broker.refuse)
     answer, seconds = self.broker.decide(
@@ -378,13 +395,84 @@ class Requests:
     if reason: grant['reason'] = reason
     with self.sbx.grants_lock():
       sbx.write_grants(self.path, self.grants(now) + [grant])
-    return {'granted': True, 'expires': grant.get('expires')}
+    self.reconcile()
+    return {'granted': True, 'expires': grant.get('expires'),
+            'live': self.key(params) in self.live if name == 'bind' else False}
 
 
   def grants(self, now):
     '''Those not expired.'''
     return [g for g in sbx.read_grants(self.path)
             if now < (sbx.grant_expires(g) or datetime.datetime.max)]
+
+
+  def key(self, params): return json.dumps(params, sort_keys = True)
+
+
+  def binds(self):
+    '''The file's binds in force, by key.'''
+    binds = {}
+    for grant in self.grants(datetime.datetime.now()):
+      name, params = sbx.grant_action(grant)
+      if name != 'bind': continue
+      try: params = self.sbx.check_grant(name, params)
+      except sbx.SBError: continue
+      del params['dst']
+      binds[self.key(params)] = params
+    return binds
+
+
+  def sandbox(self):
+    '''bwrap's child, in the sandbox's mount namespace, once it started the
+    command, so it set up its mounts.'''
+    if self.bwrap is None: return
+    try:
+      pid = int(children(self.bwrap)[0])
+      if children(pid): return pid
+    except (OSError, IndexError): pass
+
+
+  def reconcile(self):
+    '''Mount and unmount binds to match the grants file.'''
+    with self.mounts:
+      try: st = os.stat(self.path)
+      except FileNotFoundError: st = None
+      if st != self.stat: self.failed.clear()
+      self.stat = st
+
+      pid = self.sandbox()
+      if pid is None: return
+      try: binds = self.binds()
+      except sbx.SBError as e:
+        print(e, flush = True)
+        return
+
+      for key in sorted(self.live.keys() - binds.keys(),
+                        key = lambda k: -len(self.live[k][0])): # Inner first
+        path, created = self.live.pop(key)
+        try: sbx.unmount_from(pid, path, created)
+        except (OSError, sbx.SBError) as e:
+          print(f'Cannot unmount "{path}": {e}', flush = True)
+        else: self.broker.log(f'Unmounted "{path}"')
+
+      for key in sorted(binds.keys() - self.live.keys() - self.failed,
+                        key = lambda k: len(binds[k]['path'])):
+        params = binds[key]
+        path, dev = params['path'], params.get('dev', False)
+        try:
+          st = os.stat(path)
+          self.live[key] = path, sbx.mount_into(
+            pid, path, (st.st_dev, st.st_ino),
+            not (params.get('read-write') or dev), dev)
+        except (OSError, sbx.SBError) as e:
+          print(f'Cannot bind "{path}": {e}', flush = True)
+          self.failed.add(key)
+        else: self.broker.log(f'Mounted "{path}"')
+
+
+  def tick(self):
+    self.reconcile()
+    return True
 
 
   def describe(self, name, params, reason):
@@ -398,7 +486,8 @@ class Requests:
       what = f"its port {params} on the host's 127.0.0.1"
     else: what = f"the host's port {params} on its localhost"
 
-    text = f'Sandbox "{self.broker.name}" asks for {what}, from its next start.'
+    when = 'now' if name == 'bind' else 'from its next start'
+    text = f'Sandbox "{self.broker.name}" asks for {what}, {when}.'
     return text + (f'\n\nIt says: {reason}' if reason else '')
 
 
@@ -425,6 +514,8 @@ def main():
   parser.add_argument('--sbx-request', help = 'request socket path to listen on')
   parser.add_argument('--requests', type = json.loads, default = {},
                       help = '"request" limits, as JSON')
+  parser.add_argument('--pid-fd', type = int, required = True,
+                      help = "fd to read bwrap's PID from")
   parser.add_argument('--ready-fd', type = int, required = True,
                       help = 'fd to write to when ready')
   parser.add_argument('--exit-fd', type = int, required = True,
@@ -440,9 +531,17 @@ def main():
   if args.ssh_agent:
     listen(args.ssh_agent, Agent(broker, args.agent, set(args.key)).serve)
   if args.sbx_request:
-    listen(args.sbx_request, Requests(broker, args.requests).serve)
+    requests = Requests(broker, args.requests)
+    listen(args.sbx_request, requests.serve)
   os.write(args.ready_fd, b'x')
   os.close(args.ready_fd)
+
+  if args.sbx_request:
+    def read_pid(): # One write, forks of sbx may hold the pipe
+      pid = os.read(args.pid_fd, 32)
+      if pid: requests.bwrap = int(pid)
+    threading.Thread(target = read_pid, daemon = True).start()
+    GLib.timeout_add_seconds(TICK, requests.tick)
 
   loop = GLib.MainLoop()
   GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, args.exit_fd,

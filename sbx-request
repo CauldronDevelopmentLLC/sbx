@@ -49,8 +49,8 @@ except (KeyError, OSError, ValueError) as e:
 
 if 'limits' in reply: print(json.dumps(reply['limits'], indent = 2))
 elif reply['granted']:
-  print('Granted, from the next start' + (f', until {reply["expires"]}'
-                                          if reply.get('expires') else ''))
+  print('Granted, ' + ('now' if reply.get('live') else 'from the next start') +
+        (f', until {reply["expires"]}' if reply.get('expires') else ''))
 else:
   print(f'Refused: {reply["error"]}', file = sys.stderr)
   sys.exit(1)

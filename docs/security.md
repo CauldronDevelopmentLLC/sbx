@@ -237,8 +237,13 @@ read-write, and last, as the sandbox's, its reason:
 - *Deny for N* - Every request, without asking, until the time is up.
 - *Allow for N* - This request, the grant expiring then.
 
-A grant is added to the sandbox's grants file and applies from its next
-start.  A request granted before is granted without asking.  Granting is the
+A grant is added to the sandbox's grants file.  A bind applies at once,
+others from the sandbox's next start, see [Grants](configuration.md#grants).
+A request granted before is granted without asking.  To bind live,
+``sbx-broker`` forks a process which joins the user namespace owning the
+sandbox's mounts, as its owner, so without privileges.  It is not dumpable,
+so the sandbox cannot ptrace it, never joins its PID namespace and mounts only
+if the path is still the file checked, by device and inode.  Granting is the
 user's decision: read-write access to a directory whose files the host
 executes or trusts, e.g. a project's build scripts or git hooks, lets the
 sandbox run code outside it.  ``sbx grant list`` shows what was granted.

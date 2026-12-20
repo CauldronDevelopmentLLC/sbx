@@ -14,6 +14,7 @@ import subprocess
 import errno
 import ctypes
 import socket
+import struct
 import termios
 import json
 import pickle
@@ -60,8 +61,13 @@ BLOCKED_NETS   = ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16',
                   'fe80::/10', 'ff00::/8')
 DNS_FORWARD    = '192.0.2.53' # TEST-NET-1, pasta maps it to the host's resolver
 NS_GET_USERNS  = 0xb701       # From linux/nsfs.h
-PR_SET_PDEATHSIG, PR_SET_SECCOMP, PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS = \
-  1, 22, 24, 38
+PR_SET_PDEATHSIG, PR_SET_DUMPABLE, PR_SET_SECCOMP, PR_CAPBSET_DROP, \
+  PR_SET_NO_NEW_PRIVS = 1, 4, 22, 24, 38
+# Mount API, the same numbers on all architectures but alpha
+SYS_OPEN_TREE, SYS_MOVE_MOUNT, SYS_MOUNT_SETATTR = 428, 429, 442
+AT_FDCWD, AT_EMPTY_PATH, AT_RECURSIVE, OPEN_TREE_CLONE = -100, 0x1000, 0x8000, 1
+MOVE_MOUNT_F_EMPTY_PATH, MNT_DETACH = 4, 2
+MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV = 1, 2, 4
 SECCOMP_MODE_FILTER = 2
 PROXY_VARS     = ('http_proxy', 'https_proxy', 'ftp_proxy') # For proxy: <url>
 LIMITS         = ('cpuset', 'cpu', 'memory', 'memory-high', 'swap', 'pids',
@@ -117,6 +123,82 @@ def parse_request(name, limit):
   if name == 'allow-net': return parse_allow_net(limit)
   if name in ('host-port', 'listen-port'): return port_range(parse_ports(limit))
   return limit if name == 'dev' else os.path.realpath(limit)
+
+
+def syscall(number, *args):
+  result = libc.syscall(number, *args)
+  if result < 0: raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+  return result
+
+
+def in_mounts(pid, func):
+  '''func(mnt), in a child joined to the user namespace owning mnt, pid's
+  mount namespace, as its owner, so without privileges.  Its result.'''
+  mnt = os.open(f'/proc/{pid}/ns/mnt', os.O_RDONLY)
+  r, w = os.pipe()
+
+  child = os.fork()
+  if child == 0:
+    result = SBError('Failed')
+    try:
+      os.close(r)
+      libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) # Holds host fds, see setns()
+      os.setns(fcntl.ioctl(mnt, NS_GET_USERNS), os.CLONE_NEWUSER)
+      result = func(mnt)
+    except Exception as e: result = SBError(str(e))
+    finally: # Never unwinds into the caller's code
+      try: os.write(w, pickle.dumps(result))
+      finally: os._exit(0)
+
+  os.close(w)
+  os.close(mnt)
+  with open(r, 'rb') as f: result = pickle.loads(f.read())
+  os.waitpid(child, 0)
+  if isinstance(result, SBError): raise result
+  return result
+
+
+def mount_into(pid, path, ino, read_only, dev):
+  '''Bind path, a host path, at the same path in pid's mount namespace, if it
+  is still ino, (st_dev, st_ino), e.g. not a symlink swapped in since it was
+  checked.  Whether the mount point was created.'''
+  attrs = MOUNT_ATTR_NOSUID | (0 if dev else MOUNT_ATTR_NODEV) | \
+    (MOUNT_ATTR_RDONLY if read_only else 0) # As bwrap's binds
+  attr  = struct.pack('QQQQ', attrs, 0, 0, 0)
+
+  def bind(mnt):
+    os.unshare(os.CLONE_NEWNS) # A copy of the host's mounts, ours to clone
+    tree = syscall(SYS_OPEN_TREE, AT_FDCWD, path.encode(),
+                   OPEN_TREE_CLONE | AT_RECURSIVE)
+    st = os.fstat(tree)
+    if (st.st_dev, st.st_ino) != ino: raise SBError(f'"{path}" changed')
+    syscall(SYS_MOUNT_SETATTR, tree, b'', AT_EMPTY_PATH | AT_RECURSIVE, attr,
+            len(attr))
+
+    os.setns(mnt, os.CLONE_NEWNS) # In its root, the sandbox's
+    created = not os.path.lexists(path)
+    if created:
+      os.makedirs(os.path.dirname(path), exist_ok = True)
+      if stat.S_ISDIR(st.st_mode): os.mkdir(path)
+      else: os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    syscall(SYS_MOVE_MOUNT, tree, b'', AT_FDCWD, path.encode(),
+            MOVE_MOUNT_F_EMPTY_PATH)
+    return created
+
+  return in_mounts(pid, bind)
+
+
+def unmount_from(pid, path, created):
+  '''Undo mount_into(), or a bind at start, which leaves its mount point.'''
+  def unmount(mnt):
+    os.setns(mnt, os.CLONE_NEWNS)
+    if libc.umount2(path.encode(), MNT_DETACH) < 0:
+      raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    if created:
+      try: os.rmdir(path) if os.path.isdir(path) else os.remove(path)
+      except OSError: pass
+
+  in_mounts(pid, unmount)
 
 
 def read_grants(path):
@@ -361,6 +443,7 @@ class SBX:
     self.proxies          = set()
     self.ssh_keys         = set() # Fingerprints, see action_ssh_agent()
     self.requests         = {} # Name -> limits, see action_request()
+    self.broker_pid       = None # Write end, see setup_broker()
     self.limits           = {}
     self.cgroup           = None # The run's, see setup_cgroup()
     self.stopped          = None # Why sbx stopped the run, see stop()
@@ -1208,9 +1291,12 @@ class SBX:
     if self.requests: args.append('--requests=' + json.dumps(
       {name: sorted(limits) for name, limits in self.requests.items()}))
 
-    self.start_helper('sbx-broker', [self.args.name, f'--exit-fd={self.sync_r}']
-                      + args, f'{self.runtime_dir}/sbx/{self.args.name}/'
-                      'broker.log', [self.sync_r])
+    pid_r, self.broker_pid = os.pipe() # bwrap's, see run_sandbox()
+    self.start_helper('sbx-broker', [self.args.name, f'--exit-fd={self.sync_r}',
+                                     f'--pid-fd={pid_r}'] + args,
+                      f'{self.runtime_dir}/sbx/{self.args.name}/broker.log',
+                      [self.sync_r, pid_r])
+    os.close(pid_r)
 
 
   def watch_sandbox(self):
@@ -1987,6 +2073,10 @@ class SBX:
       except OSError as e: print(f'ERROR: {e}', file = sys.stderr)
       finally: os._exit(1)
 
+    if self.broker_pid is not None:
+      os.write(self.broker_pid, str(child).encode())
+      os.close(self.broker_pid)
+
     # Into the run's cgroup before bwrap starts, so nothing escapes its limits
     os.close(go_r)
     if self.cgroup:
@@ -2264,7 +2354,8 @@ class SBX:
 
 
   def grant_revoke(self):
-    '''Effective at the sandbox's next start.'''
+    '''A running sandbox's sbx-broker unmounts binds, others go at its next
+    start.'''
     path, numbers = self.grants_file(self.args.target), set(self.args.numbers)
     with self.grants_lock():
       grants = read_grants(path)

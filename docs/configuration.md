@@ -258,8 +258,11 @@ Requires Linux 5.14+, for ``cgroup.kill``.
 
 ## Grants
 
-A grant adds access to a sandbox, or a container, at its next start.  Grants
-are in ``~/.local/share/sbx/grants/<sandbox>.yml``, or
+A grant adds access to a sandbox, or a container, from its next start, and a
+bind, of a path or device, at once if it runs with ``request``: its
+``sbx-broker`` mounts and unmounts binds to match the grants file, within 2
+seconds of a change or an expiry, e.g. ``sbx grant revoke``.  Unmounting
+leaves files the sandbox opened, or copied, with it.  Grants are in ``~/.local/share/sbx/grants/<sandbox>.yml``, or
 ``<sandbox>/<container>.yml``, where no sandbox can reach them.  Each is one
 action with when it was granted, when it expires, if ever, and why:
 
@@ -287,7 +290,9 @@ sbx grant revoke <sandbox> <n>...   # <sandbox>/<container> for a container's
 sbx grant edit <sandbox>
 ```
 
-``sbx rename`` and ``sbx delete`` move or delete a sandbox's grants.
+``sbx rename`` and ``sbx delete`` move or delete a sandbox's grants.  A bind
+is mounted at its resolved path, in a mount point sbx creates if needed, which
+fails under a read-only path.
 
 A sandbox with ``request`` can ask for grants itself, the user approving each
 in a dialog, see [Requests](security.md#requests).  In the sandbox:

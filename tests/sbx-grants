@@ -2,7 +2,7 @@
 '''Tests of grants: the grants file applied at start within the "request"
 limits, sbx grant, and requests to sbx-broker.  The dialog is not tested.'''
 
-import os, sys, json, shutil, subprocess, tempfile
+import os, sys, json, time, shutil, datetime, subprocess, tempfile
 
 SBX  = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sbx')
 REQ  = 'python3 /tmp/sbx-request'
@@ -40,7 +40,8 @@ def config(script, request = True):
 def grants(name, *items):
   path = f'{GRANTS}/{name}.yml'
   os.makedirs(os.path.dirname(path), exist_ok = True)
-  with open(path, 'w') as f: json.dump({'grants': list(items)}, f) # YAML
+  with open(f'{path}.tmp', 'w') as f: json.dump({'grants': list(items)}, f) # YAML
+  os.replace(f'{path}.tmp', path) # Atomic, as sbx-broker may read it
 
 procs = []
 try:
@@ -127,7 +128,7 @@ try:
   check('a request beyond the limits is refused', 'outside 1' in r.stdout and
         f'Refused: "{tmp}/other" is not in a path' in r.stderr, r)
   check('a request never granted is refused', 'never 1' in r.stdout and f'"{tmp}/.ssh" is never granted' in r.stderr, r)
-  check('a request granted before is granted', 'Granted, from the next start\ngranted 0' in r.stdout, r)
+  check('a request granted before is granted, bound at start', 'Granted, now\ngranted 0' in r.stdout, r)
   check('a request waits for the dialog', 'asks 124' in r.stdout, r)
   check('an invalid request', 'Invalid request' in r.stdout, r.stdout)
 
@@ -139,6 +140,44 @@ try:
   config(f'printenv SBX_REQUEST || echo unset; {REQ} limits; echo "client $?"', request = False)
   r = sbx('run', NAME)
   check('no request socket without "request"', 'unset\nclient 2' in r.stdout and 'may not ask' in r.stderr, r)
+
+  # Binds follow the grants file while the sandbox runs
+  for d in ('live', 'exp'):
+    os.makedirs(f'{tmp}/allowed/{d}')
+    with open(f'{tmp}/allowed/{d}/x', 'w') as f: f.write(d)
+  A = f'{tmp}/allowed'
+  state = (f'for i in $(seq 120); do echo "$(cat {A}/live/x 2>/dev/null || echo -) $(cat {A}/rw/x 2>/dev/null || echo -) '
+           f'$(cat {A}/exp/x 2>/dev/null || echo -) $(cat {tmp}/other/x 2>/dev/null || echo -) '
+           f'$(test -c /dev/net/tun && echo dev || echo -) $(touch {A}/live/w 2>/dev/null && echo w || echo -)"; sleep 0.25; done')
+  rw = {'bind': {'path': f'{A}/rw', 'read-write': True}}
+  grants(NAME, rw)
+  config(state)
+  p = subprocess.Popen([SBX, 'run', NAME], stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
+
+  def until(expect, timeout = 8):
+    '''The sandbox's state once it is expect, e.g. "live", or the last.'''
+    end, line = time.monotonic() + timeout, ''
+    while time.monotonic() < end and (line := p.stdout.readline()):
+      if line.split() == expect.split(): return line
+    return line
+
+  check('a bind at start', until('- allowed/rw/x - - - -').strip() == '- allowed/rw/x - - - -')
+  live = {'bind': {'path': f'{A}/live'}}
+  grants(NAME, rw, live, {'bind': {'path': f'{tmp}/other'}})
+  check('a grant added to the file is bound', until('live allowed/rw/x - - - -').split() == 'live allowed/rw/x - - - -'.split())
+  r = sbx('grant', 'revoke', NAME, '1')
+  check('sbx grant revoke unmounts, a bind at start too', until('live - - - - -').split() == 'live - - - - -'.split(), r.stderr)
+  soon = (datetime.datetime.now() + datetime.timedelta(seconds = 4)).isoformat(timespec = 'seconds')
+  grants(NAME, live, {'bind': {'path': f'{A}/exp'}, 'expires': soon}, {'bind': {'path': '/dev/net/tun', 'dev': True}})
+  dev = 'dev' if os.path.exists('/dev/net/tun') else '-'
+  check('a device and an expiring grant are bound', until(f'live - exp - {dev} -').split() == f'live - exp - {dev} -'.split())
+  check('an expired grant is unmounted', until(f'live - - - {dev} -').split() == f'live - - - {dev} -'.split())
+  grants(NAME, {'bind': {'path': f'{A}/live', 'read-write': True}})
+  check('read-only stays read-only, read-write needs bind-rw', until('- - - - - -').split() == '- - - - - -'.split())
+  p.terminate()
+  p.communicate(timeout = 30)
+  log = open(f'{os.environ.get("XDG_RUNTIME_DIR", f"/run/sbx/{os.getuid()}")}/sbx/{NAME}/broker.log').read()
+  check('nothing outside "request" bound', f'{tmp}/other' not in log and 'Cannot' not in log, log)
 
 finally:
   for p in procs: p.terminate()
