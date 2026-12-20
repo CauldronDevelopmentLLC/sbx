@@ -1354,6 +1354,10 @@ class SBX:
       sock, dst = f'{self.state}/{name}', f'{self.runtime_dir}/{name}'
       args.append(f'--{name}={sock}')
       self.cmd_args.extend(('--bind', sock, dst, '--setenv', env, dst))
+    if self.requests: # For agents, which may not know sbx
+      sock = f'{self.runtime_dir}/sbx-request'
+      self.cmd_args.extend(('--setenv', 'SBX_HELP', 'To ask the user for more '
+                            f'access: curl --unix-socket {sock} http://sbx/'))
 
     if 'ssh-agent' in socks:
       args += [f'--agent={agent}'] + [f'--key={k}' for k in sorted(self.ssh_keys)]

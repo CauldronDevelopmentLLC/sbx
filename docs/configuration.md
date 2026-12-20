@@ -311,6 +311,8 @@ curl --unix-socket "$SBX_REQUEST" http://sbx/ \
 
 A request is one action, as in the grants file.  It is answered, once the user
 has, with status 200 if granted, 403 if refused, and JSON.
+``$SBX_HELP`` says so, for agents which do not know sbx: ``To ask the user
+for more access: curl --unix-socket <socket> http://sbx/``.
 
 # Actions
 

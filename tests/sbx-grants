@@ -153,7 +153,12 @@ try:
   check('without a display requests are refused', replies(r.stdout) == [({'granted': False, 'error': 'No display'}, '403')] and
         'WARNING: No display' in r.stderr, r)
 
-  config(f'printenv SBX_REQUEST || echo unset', request = False)
+  config('printenv SBX_HELP')
+  r = sbx('run', NAME)
+  check('SBX_HELP tells how to ask', r.stdout.startswith('To ask the user for more access: curl --unix-socket /') and
+        r.stdout.endswith('/sbx-request http://sbx/\n'), r)
+
+  config(f'printenv SBX_REQUEST SBX_HELP || echo unset', request = False)
   r = sbx('run', NAME)
   check('no request socket without "request"', r.stdout == 'unset\n', r)
 
