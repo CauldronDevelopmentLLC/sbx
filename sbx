@@ -971,18 +971,23 @@ class SBX:
     if not agent:
       print('WARNING: No SSH_AUTH_SOCK, "ssh-agent" skipped', file = sys.stderr)
       return
+    refuse = None
     if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
-      print('WARNING: No display, "ssh-agent" refuses signing',
-            file = sys.stderr)
+      refuse = 'No display'
+    elif self.x11 == 'trusted': # XTEST etc. could answer the dialog
+      refuse = '"x11: trusted" could answer the dialog'
+    if refuse:
+      print(f'WARNING: {refuse}, "ssh-agent" refuses signing', file = sys.stderr)
 
     dir  = f'{self.runtime_dir}/sbx/{self.args.name}'
     sock = f'{self.state}/ssh-agent' # Removed with the state on exit
     dst  = f'{self.runtime_dir}/ssh-agent'
     os.makedirs(self.state, mode = 0o700, exist_ok = True)
 
-    keys = [f'--key={key}' for key in sorted(self.ssh_keys)]
+    args = [f'--key={key}' for key in sorted(self.ssh_keys)]
+    if refuse: args.append(f'--refuse={refuse}')
     self.start_helper('sbx-ssh-agent', [self.args.name, agent, sock,
-                                        f'--exit-fd={self.sync_r}'] + keys,
+                                        f'--exit-fd={self.sync_r}'] + args,
                       f'{dir}/ssh-agent.log', [self.sync_r])
     self.cmd_args.extend(
       ('--bind', sock, dst, '--setenv', 'SSH_AUTH_SOCK', dst))

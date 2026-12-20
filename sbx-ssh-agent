@@ -11,7 +11,10 @@ allow once, or allow or deny all for some minutes, which covers every key and
 server.  One dialog is shown at a time, other requests wait for its answer.  A
 plain deny also refuses those waiting.  The server is named if the host's
 agent verified the client's session-bind, the request is for that session and
-the server's key is in known_hosts.  Without a display signing is refused.
+the server's key is in known_hosts.  Without a display, or with --refuse,
+signing is refused.  The dialog's buttons work only after BUTTON_DELAY, so a
+click or key the sandbox timed, e.g. with a pointer warp, cannot answer it, and
+it is hidden from accessibility, which a sandbox may reach.
 Tests: tests/sbx-ssh.
 '''
 
@@ -25,6 +28,7 @@ import argparse
 import threading
 import gi
 gi.require_version('Gtk', '3.0')
+os.environ['NO_AT_BRIDGE'] = '1' # Before Gtk's import, which initializes it
 from gi.repository import Gtk, GLib
 
 
@@ -36,6 +40,7 @@ MAX_MSG      = 256 * 1024 # As OpenSSH's agent
 
 # Dialog answers
 DENY_FOR, DENY, ONCE, ALLOW_FOR = 1, 2, 3, 4
+BUTTON_DELAY = 1000 # ms after the dialog is mapped
 
 
 def fingerprint(blob):
@@ -97,11 +102,11 @@ def string(data): return struct.pack('>I', len(data)) + data
 
 
 class Proxy:
-  def __init__(self, name, agent, keys, display, verbose):
+  def __init__(self, name, agent, keys, refuse, verbose):
     self.name, self.agent, self.verbose = name, agent, verbose
     self.keys        = keys # Fingerprints on offer
     self.missing     = set(keys) # Not yet seen in the host agent
-    self.display     = display # Without, signing is refused
+    self.refuse      = refuse # Why signing is refused, if it is
     self.comments    = {} # Key blob -> comment
     self.lock        = threading.Lock() # One dialog at a time
     self.minutes     = 10 # The last chosen
@@ -176,8 +181,8 @@ class Proxy:
 
 
   def approve(self, key, host):
-    if not self.display:
-      print('Signing refused, no display for the dialog', flush = True)
+    if self.refuse:
+      print(f'Signing refused: {self.refuse}', flush = True)
       return False
 
     start = time.monotonic()
@@ -237,6 +242,13 @@ class Proxy:
     allow_for = dialog.add_button('', ALLOW_FOR)
     dialog.set_default_response(DENY)
 
+    def sensitive(on):
+      for answer in (DENY_FOR, DENY, ONCE, ALLOW_FOR):
+        dialog.set_response_sensitive(answer, on)
+    sensitive(False)
+    def mapped(*_): GLib.timeout_add(BUTTON_DELAY, sensitive, True)
+    dialog.connect('map-event', mapped)
+
     def relabel(*_):
       n = spin.get_value_as_int()
       deny_for.set_label(f'Deny for {n} min')
@@ -265,11 +277,12 @@ def main():
                       help = 'exit on EOF')
   parser.add_argument('--key', action = 'append', default = [],
                       help = 'fingerprint of a key on offer')
+  parser.add_argument('--refuse', help = 'refuse signing, giving this reason')
   parser.add_argument('--verbose', action = 'store_true')
   args = parser.parse_args()
 
-  proxy = Proxy(args.name, args.agent, set(args.key), Gtk.init_check()[0],
-                args.verbose)
+  refuse = args.refuse or (None if Gtk.init_check()[0] else 'No display')
+  proxy  = Proxy(args.name, args.agent, set(args.key), refuse, args.verbose)
 
   server = socket.socket(socket.AF_UNIX)
   os.umask(0o077)

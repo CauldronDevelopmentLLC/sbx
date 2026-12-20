@@ -18,10 +18,11 @@ def check(name, ok, detail = ''):
   fails += not ok
   print(f'{"PASS" if ok else "FAIL"} {name}' + ('' if ok else f' {detail}'))
 
-def run(script, keys = None, **env):
+def run(script, keys = None, x11 = None, **env):
   # The offered keys, by public key file and by fingerprint, and the public key of one not offered
   keys = keys or [f'{tmp}/key.pub', fingerprint('byfp')]
-  rules = {'_ssh': [{'ssh-agent': keys}, {'file': {'path': '/tmp/other.pub', 'data': open(f'{tmp}/other.pub').read()}}]}
+  rules = {'_ssh': [{'ssh-agent': keys}, {'file': {'path': '/tmp/other.pub', 'data': open(f'{tmp}/other.pub').read()}}] +
+                   ([{'x11': x11}] if x11 else [])}
   with open(CONFIG, 'w') as f: # YAML
     json.dump({'imports': ['global'], 'use': ['common', '_ssh'], 'command': ['bash', '-c', script], 'rules': rules}, f)
   return subprocess.run([SBX, 'run', NAME], capture_output = True, text = True, timeout = 60,
@@ -81,6 +82,11 @@ try:
           DISPLAY = '', WAYLAND_DISPLAY = '')
   check('without a display signing is refused', r.returncode == 0 and 'refused' in r.stdout and
         'No display' in r.stderr, (r.stdout, r.stderr))
+
+  r = run('ssh-add -L > /tmp/k.pub; echo hi > /tmp/m; ssh-keygen -Y sign -f /tmp/k.pub -n test /tmp/m || echo refused',
+          x11 = 'trusted')
+  check('with "x11: trusted" signing is refused', r.returncode == 0 and 'refused' in r.stdout and
+        'x11: trusted' in r.stderr, (r.stdout, r.stderr))
 
 finally:
   for p in procs: p.terminate()

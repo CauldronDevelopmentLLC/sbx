@@ -221,6 +221,10 @@ sandbox, the key and, if known, the server:
   without asking, until the time is up.  N defaults to the last one chosen.
 
 One dialog is shown at a time and stays until answered, so ssh waits for it.
+Its buttons work only a second after it appears, so a click or key timed by
+the sandbox cannot answer it, and it is hidden from accessibility.  With
+``x11: trusted`` the sandbox could answer it, so signing is refused, as it is
+without a display.
 The server is named only if the host's agent verified the session it is for
 and its key is in ``known_hosts``, not hashed.  An approved signature lets the
 sandbox log in and do anything the key allows on that server.  Each container
