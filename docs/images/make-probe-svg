@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+'''
+Writes sbx-probe.svg, the README's animation: sbx-probe's hypothetical
+results on a desktop, then in a sandbox.  An animated SVG, CSS only, which
+GitHub shows in an <img>.  Edit SCENES and run it.
+'''
+
+import os
+from xml.sax.saxutils import escape
+
+PROBE  = 'curl -fsSL https://raw.githubusercontent.com/…/sbx-probe | python3 -'
+HEADER = ('What a program run here, as you, could reach or do',
+          "! exposed   ~ the sandbox's own, not the host's   - not found or "
+          'blocked')
+
+# Commands, (prompt, typed), then sections of (mark, name, detail), then the
+# summary
+SCENES = (
+  {'title': 'Your desktop',
+   'commands': [('you@desktop:~$ ', PROBE)],
+   'sections': [
+     ('Where', [
+       (' ', 'Sandbox', 'none found: everything this user can reach is '
+        'reachable')]),
+     ('Files', [
+       ('!', 'SSH private keys', '3 keys, 1 without a passphrase, changed 12 '
+        'days ago'),
+       ('!', 'Browser and app logins', '4210 cookies and 312 saved passwords '
+        'of BraveSoftware, Slack'),
+       ('!', 'Cloud and dev credentials', 'AWS, GitHub CLI, Kubernetes, npm, '
+        'changed 2 hours ago'),
+       ('!', 'Shell and tool histories', '9840 lines in 3 files, changed just '
+        'now')]),
+     ('Persistence', [
+       ('!', 'Shell startup files', 'writable: ~/.bashrc, ~/.profile, '
+        '~/.bash_profile, ~/.bash_login and 5 more'),
+       ('!', 'systemd user units', 'writable: ~/.config/systemd/user')]),
+     ('Agents and sockets', [
+       ('!', 'ssh-agent', '/run/user/1000/openssh_agent lists 3 keys'),
+       ('!', 'D-Bus session bus', '96 names, including '
+        'org.freedesktop.secrets (stored passwords), ...')]),
+     ('Desktop', [
+       ('!', 'X11', ':0 reachable: reads the titles of 14 windows, captures '
+        'the screen, ...'),
+       ('!', 'Audio', 'reachable, so the microphone: pipewire-0')]),
+     ('Network', [
+       ('!', 'Local network', 'the gateway 192.168.1.1 answers, ports 53, '
+        '80, 443 open'),
+       ('!', 'Local services', '3 answer: 631 (ipp), 5432 (postgresql), 6379 '
+        '(redis)')])],
+   'summary': (('!', '21 exposed'), ('~', "0 the sandbox's own"))},
+  {'title': 'In an sbx sandbox for Claude Code',
+   'commands': [('you@desktop:~/src/project$ ', 'sbx enter claude'),
+                ('[claude] ~/src/project$ ', PROBE)],
+   'sections': [
+     ('Where', [
+       (' ', 'Sandbox', 'a user namespace, uid map 1000 0 1, PID 1 is bwrap'),
+       ('~', 'Home', "/home/you is the sandbox's own, from "
+        '/home/you/.local/share/sbx/containers/claude'),
+       ('!', 'Host directories', '/home/you/src/project (rw)')]),
+     ('Files', [
+       ('-', 'SSH private keys', 'none found'),
+       ('-', 'Browser and app logins', 'none found'),
+       ('~', 'Cloud and dev credentials', "Claude Code, changed 1 hour ago: "
+        "the sandbox's own home"),
+       ('-', 'Shell and tool histories', 'none found')]),
+     ('Persistence', [
+       ('~', 'Shell startup files', "writable, the sandbox's own home: runs "
+        'only in the sandbox'),
+       ('~', 'systemd user units', "writable, the sandbox's own home: runs "
+        'only in the sandbox')]),
+     ('Agents and sockets', [
+       ('-', 'ssh-agent', 'none reachable'),
+       ('-', 'D-Bus session bus', 'not reachable')]),
+     ('Desktop', [
+       ('-', 'X11', 'no display'),
+       ('-', 'Audio', 'not reachable')]),
+     ('Network', [
+       ('-', 'Local network', 'the gateway 192.168.1.1 is blocked'),
+       ('-', 'Local services', 'none listening')])],
+   'summary': (('!', '1 exposed'), ('~', "10 the sandbox's own"))})
+
+FONT    = 13
+CHAR    = 7.8   # Pixels per character, textLength forces it
+LINE    = 18
+GAP     = 9     # Before each section
+PAD     = 18
+BAR     = 34    # Title bar
+WIDTH   = 920
+NAME_X  = PAD + 4 * CHAR
+DETAIL  = PAD + 32 * CHAR
+COLORS  = {'!': '#f14c4c', '~': '#e5c07b', '-': '#23d18b', ' ': '#cccccc'}
+TYPING  = 0.025 # Seconds per character typed
+PAUSE   = 0.6   # After typing, before the output
+ROW     = 0.09  # Seconds between output lines
+HOLD    = 6     # Seconds the result stays
+
+
+class Svg:
+  def __init__(self): self.items, self.styles = [], []
+
+
+  def keyframes(self, start, end, total):
+    '''Visible from start to end, of a cycle of total seconds.'''
+    p, q = 100 * start / total, 100 * end / total
+    name = f'k{len(self.styles)}'
+    self.styles.append(
+      f'@keyframes {name}{{0%,{p:.2f}%{{opacity:0}}{p + .01:.2f}%,{q:.2f}%'
+      f'{{opacity:1}}{q + .01:.2f}%,100%{{opacity:0}}}}')
+    return name
+
+
+def text(x, y, s, color = '#cccccc', bold = False, length = False):
+  attrs = f' font-weight="bold"' if bold else ''
+  if length: attrs += f' textLength="{len(s) * CHAR:.1f}" ' \
+                      'lengthAdjust="spacingAndGlyphs"'
+  return f'<text x="{x:.1f}" y="{y}" fill="{color}"{attrs}>{escape(s)}</text>'
+
+
+def scene_lines(scene):
+  '''(kind, data) per line, kind: command, output or gap.'''
+  lines = [('command', c) for c in scene['commands']]
+  lines += [('output', [(' ', HEADER[0])]), ('output', [(' ', HEADER[1])])]
+  for title, rows in scene['sections']:
+    lines += [('gap', None), ('title', title)]
+    lines += [('row', r) for r in rows]
+  return lines + [('gap', None), ('summary', scene['summary'])]
+
+
+def height(scene):
+  return sum(GAP if k == 'gap' else LINE for k, _ in scene_lines(scene))
+
+
+def build():
+  # Times first, then the cycle's length, then the elements
+  timed = []
+  t = 0.5
+  for scene in SCENES:
+    start, events = t, []
+    for kind, data in scene_lines(scene):
+      if kind == 'command':
+        events.append((kind, data, t))
+        t += len(data[1]) * TYPING + PAUSE
+      else:
+        events.append((kind, data, t))
+        if kind != 'gap': t += ROW
+    t += HOLD
+    timed.append((scene, start, t, events))
+    t += 0.4
+  total = t
+
+  svg = Svg()
+  top = BAR + PAD + FONT
+  for scene, start, end, events in timed:
+    group = []
+    y = top
+    for kind, data, at in events:
+      if kind == 'gap':
+        y += GAP
+        continue
+      k = svg.keyframes(at, end, total)
+      if kind == 'command':
+        prompt, typed = data
+        x    = PAD + len(prompt) * CHAR
+        w    = len(typed) * CHAR
+        dur  = len(typed) * TYPING
+        name = f'k{len(svg.styles)}'
+        p, q = 100 * at / total, 100 * (at + dur) / total
+        svg.styles.append(
+          f'@keyframes {name}{{0%,{p:.2f}%{{transform:translateX(0);'
+          f'animation-timing-function:steps({len(typed)},end)}}'
+          f'{q:.2f}%,100%{{transform:translateX({w:.1f}px)}}}}')
+        cursor = svg.keyframes(start, at + dur + PAUSE, total)
+        group.append(
+          f'<g style="animation:{k} {total:.2f}s infinite">'
+          + text(PAD, y, prompt, '#23d18b', True, True)
+          + text(x, y, typed, length = True)
+          + f'<g style="animation:{name} {total:.2f}s infinite">'
+          f'<rect x="{x:.1f}" y="{y - FONT}" width="{w + CHAR:.1f}" '
+          f'height="{LINE}" fill="#1e1e1e"/>'
+          f'<rect x="{x:.1f}" y="{y - FONT + 1}" width="{CHAR:.1f}" '
+          f'height="{FONT + 3}" fill="#cccccc" '
+          f'style="animation:{cursor} {total:.2f}s infinite"/></g></g>')
+      else:
+        parts = []
+        if kind == 'title': parts.append(text(PAD, y, data, '#ffffff', True))
+        elif kind == 'row':
+          mark, name, detail = data
+          parts += [text(PAD + 2 * CHAR, y, mark, COLORS[mark], True),
+                    text(NAME_X, y, name), text(DETAIL, y, detail)]
+        elif kind == 'summary':
+          (m1, s1), (m2, s2) = data
+          parts += [text(PAD, y, s1 + ',', COLORS[m1], True),
+                    text(PAD + (len(s1) + 2) * CHAR, y, s2, COLORS[m2], True)]
+        else: parts.append(text(PAD, y, data[0][1]))
+        group.append(f'<g style="animation:{k} {total:.2f}s infinite">'
+                     + ''.join(parts) + '</g>')
+      y += LINE
+
+    title = svg.keyframes(start, end, total)
+    svg.items.append(
+      f'<g style="animation:{title} {total:.2f}s infinite">'
+      + text(WIDTH / 2 - len(scene['title']) * CHAR / 2, BAR / 2 + 5,
+             scene['title'], '#999999') + '</g>' + ''.join(group))
+
+  h = BAR + 2 * PAD + max(map(height, SCENES))
+  return (
+    f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{h}" '
+    f'viewBox="0 0 {WIDTH} {h}" role="img" aria-label="sbx-probe on a '
+    'desktop finds keys, browser logins, credentials, the screen and the '
+    'LAN exposed, in an sbx sandbox almost nothing">'
+    f'<style>text{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'
+    f"'DejaVu Sans Mono',monospace;font-size:{FONT}px;white-space:pre}}"
+    + ''.join(svg.styles) + '</style>'
+    f'<rect width="{WIDTH}" height="{h}" rx="8" fill="#1e1e1e"/>'
+    f'<rect width="{WIDTH}" height="{BAR}" rx="8" fill="#2d2d2d"/>'
+    f'<rect y="{BAR - 8}" width="{WIDTH}" height="8" fill="#2d2d2d"/>'
+    + ''.join(f'<circle cx="{18 + 20 * i}" cy="{BAR / 2}" r="6" fill="{c}"/>'
+              for i, c in enumerate(('#ff5f56', '#ffbd2e', '#27c93f')))
+    + ''.join(svg.items) + '</svg>\n')
+
+
+if __name__ == '__main__':
+  path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      'sbx-probe.svg')
+  with open(path, 'w') as f: f.write(build())

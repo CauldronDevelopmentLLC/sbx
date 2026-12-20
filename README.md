@@ -23,29 +23,9 @@ secrets and needs only Python and curl, not sbx:
 curl -fsSL https://raw.githubusercontent.com/CauldronDevelopmentLLC/sbx/refs/heads/main/sbx-probe | python3 -
 ```
 
-E.g. on a test server with a virtual display, outside a sandbox:
+Hypothetical results on a desktop, then in an sbx sandbox:
 
-```text
-  ! Shell startup files         writable: ~/.bashrc, ~/.profile, ~/.bash_profile, ~/.bash_login and 5 more
-  ! gpg-agent                   reachable: decrypts and signs, if unlocked
-  ! X11                         :55 reachable: reads the titles of 1 window, captures the screen, injects input, XTEST, records input, RECORD, reads the clipboard, 8 bytes
-  ! Your processes              reads the environment and command line of 4: Xvfb, bash, dbus-daemon, python3
-  ! Abstract sockets            7 reachable, e.g. @/tmp/.X11-unix/X55, ...
-
-14 exposed, 0 the sandbox's own
-```
-
-In a sandbox with the default rules and ``x11``:
-
-```text
-  ~ Shell startup files         writable, the sandbox's own home: runs only in the sandbox
-  - gpg-agent                   not reachable
-    X11                         :64 reachable, filtered: none of other windows' titles, the screen, XTEST, RECORD or the clipboard
-  ~ Your processes              reads 1, all in this sandbox: bwrap
-  - Abstract sockets            none
-
-0 exposed, 8 the sandbox's own
-```
+![sbx-probe on a desktop, then in an sbx sandbox](docs/images/sbx-probe.svg)
 
 ``~`` marks what is the sandbox's own, e.g. its private home, which a probe
 unaware of sbx would mistake for yours.  See [See what a program can
