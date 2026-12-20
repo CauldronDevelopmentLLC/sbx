@@ -60,7 +60,8 @@ BLOCKED_NETS   = ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16',
                   '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/3', 'fc00::/7',
                   'fe80::/10', 'ff00::/8')
 DNS_FORWARD    = '192.0.2.53' # TEST-NET-1, pasta maps it to the host's resolver
-GRANTED_PREF   = 150          # ip rule priority of allow-net grants
+GRANTED_PREF   = 150          # Of allow-net grants' ip rules, see net_rules()
+LOCALHOST      = ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1'))
 NS_GET_USERNS  = 0xb701       # From linux/nsfs.h
 PR_SET_PDEATHSIG, PR_SET_DUMPABLE, PR_SET_SECCOMP, PR_CAPBSET_DROP, \
   PR_SET_NO_NEW_PRIVS = 1, 4, 22, 24, 38
@@ -174,6 +175,32 @@ def run_ip(pid, args, rules = None):
   finally: os.close(net)
 
 
+def socket_maker(pid):
+  '''A process in pid's network namespace, joined to the user namespace owning
+  it, as its owner, answering each byte, a family, with a TCP socket there, or
+  none if it cannot.  Not dumpable, see in_mounts().  Our end of the socket
+  pair, it exits at its EOF.'''
+  net = os.open(f'/proc/{pid}/ns/net', os.O_RDONLY)
+  ours, theirs = socket.socketpair()
+
+  if os.fork() == 0:
+    try:
+      libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+      os.setns(fcntl.ioctl(net, NS_GET_USERNS), os.CLONE_NEWUSER)
+      os.setns(net, os.CLONE_NEWNET)
+      close_except(theirs.fileno())
+      while family := theirs.recv(1):
+        try: sock = socket.socket(family[0])
+        except OSError: theirs.send(b'x')
+        else:
+          with sock: socket.send_fds(theirs, [b'x'], [sock.fileno()])
+    finally: os._exit(0)
+
+  os.close(net)
+  theirs.close()
+  return ours
+
+
 def mount_into(pid, path, ino, read_only, dev):
   '''Bind path, a host path, at the same path in pid's mount namespace, if it
   is still ino, (st_dev, st_ino), e.g. not a symlink swapped in since it was
@@ -257,6 +284,18 @@ def port_range(spec):
   '''The ports in a spec from parse_ports().'''
   first, _, last = spec.partition('-')
   return range(int(first), int(last or first) + 1)
+
+
+def listen_tcp(sock, addr, port):
+  '''Listen on addr's port.  False if it is IPv6's and there is none.'''
+  sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+  try: sock.bind((addr, port))
+  except OSError as e:
+    if sock.family == socket.AF_INET6 and e.errno == errno.EADDRNOTAVAIL:
+      return False
+    raise
+  sock.listen()
+  return True
 
 
 def pump(src, dst):
@@ -459,8 +498,8 @@ class SBX:
     self.portal_lock      = None
     self.net              = None
     self.holder           = None # pidfd, see start_holder()
+    self.net_pid          = 0    # The network's holder, 0 for the host's
     self.allow_net        = set()
-    self.granted_net      = set() # allow-net grants, see apply_grants()
     self.host_ports       = set()
     self.listen_ports     = set()
     self.proxies          = set()
@@ -1082,10 +1121,8 @@ class SBX:
               file = sys.stderr)
         continue
       self.log(f'Granted {name}: {params}')
-      # Their own rules, which sbx-broker deletes when revoked
-      if name == 'allow-net':
-        self.granted_net.add(parse_allow_net(self.expand(params)))
-      else: self.apply_action({name: params})
+      # sbx-broker applies the others, revocable, see setup_broker()
+      if name == 'bind': self.apply_action({name: params})
 
 
   def action_limits(self, params):
@@ -1315,8 +1352,9 @@ class SBX:
     if 'ssh-agent' in socks:
       args += [f'--agent={agent}'] + [f'--key={k}' for k in sorted(self.ssh_keys)]
     if self.requests: args += ['--requests=' + json.dumps(
-      {name: sorted(limits) for name, limits in self.requests.items()}),
-      f'--net={self.net}']
+      {name: sorted(limits) for name, limits in self.requests.items()})]
+    if self.requests and self.net == 'isolated':
+      args.append(f'--net-pid={self.net_pid}')
 
     pid_r, self.broker_pid = os.pipe() # bwrap's, see run_sandbox()
     self.start_helper('sbx-broker', [self.args.name, f'--exit-fd={self.sync_r}',
@@ -1454,17 +1492,13 @@ class SBX:
         for client, server, ports in links:
           os.setns(netns[client], os.CLONE_NEWNET)
           for port in (p for spec in ports for p in port_range(spec)):
-            for family, addr in ((socket.AF_INET, '127.0.0.1'),
-                                 (socket.AF_INET6, '::1')):
+            for family, addr in LOCALHOST:
               sock = socket.socket(family)
-              sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-              try: sock.bind((addr, port))
+              try:
+                if not listen_tcp(sock, addr, port): continue
               except OSError as e:
-                if family == socket.AF_INET6 and \
-                   e.errno == errno.EADDRNOTAVAIL: continue # No IPv6
                 raise OSError(e.errno, f'Container "{client}" port {port} for '
                               f'"{server}": {e.strerror}')
-              sock.listen()
               sel.register(sock, selectors.EVENT_READ, (netns[server], port))
 
         os.write(w, b'x')
@@ -1509,9 +1543,10 @@ class SBX:
     for name, ports in links.items():
       self.add_ports(self.links.setdefault(str(name), set()), 'link', ports)
 
-    pid = 0
-    if self.net != 'host': self.start_net(pid := self.start_holder(self.sync_r))
-    if self.net_pipes: self.share_net(pid)
+    if self.net != 'host':
+      self.start_net(pid := self.start_holder(self.sync_r))
+      self.net_pid = pid
+    if self.net_pipes: self.share_net(self.net_pid)
     if self.net in ('host', 'none'): return
 
     # DNS via pasta, the host's resolver may be on a blocked network
@@ -1625,8 +1660,6 @@ class SBX:
     # The host first, allow-net cannot unblock it
     for net in host: add(50, 'prohibit', net)
     for net, port in self.allow_net: add(100, 'lookup main', net, port)
-    for net, port in self.granted_net:
-      add(GRANTED_PREF, 'lookup main', net, port)
     for net in BLOCKED_NETS: add(200, 'prohibit', net)
 
     return rules
@@ -2063,10 +2096,10 @@ class SBX:
     self.setup_seccomp()
     self.sync_r, self.sync_w = os.pipe() # See watch_sandbox()
     self.setup_portal()
-    self.setup_broker()
     self.setup_x11() # Last, so errors above don't leave a cookie unrevoked
     self.watch_sandbox()
     self.setup_net() # Configured before bwrap starts
+    self.setup_broker() # Applies grants to the network before bwrap starts
     self.wait_port()
     self.setup_cgroup() # After the helpers, which stay outside the run's
 
@@ -2378,8 +2411,7 @@ class SBX:
 
 
   def grant_revoke(self):
-    '''A running sandbox's sbx-broker unmounts binds and deletes allow-net's
-    rules, others go at its next start.'''
+    '''A running sandbox's sbx-broker revokes them.'''
     path, numbers = self.grants_file(self.args.target), set(self.args.numbers)
     with self.grants_lock():
       grants = read_grants(path)

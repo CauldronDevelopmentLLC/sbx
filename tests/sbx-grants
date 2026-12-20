@@ -2,7 +2,7 @@
 '''Tests of grants: the grants file applied at start within the "request"
 limits, sbx grant, and requests to sbx-broker.  The dialog is not tested.'''
 
-import os, sys, json, time, shutil, datetime, subprocess, tempfile
+import os, sys, json, time, shlex, shutil, socket, datetime, threading, subprocess, tempfile
 
 SBX  = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'sbx')
 REQ  = 'python3 /tmp/sbx-request'
@@ -28,14 +28,15 @@ def check(name, ok, detail = ''):
 def sbx(*args, env = {}):
   return subprocess.run([SBX, *args], capture_output = True, text = True, timeout = 60, env = {**os.environ, **env})
 
-def config(script, request = True):
+def config(script, request = True, net = None):
   limits = {'bind': ['~/allowed'], 'bind-rw': ['~/allowed/rw'], 'dev': ['/dev/net/*'],
-            'allow-net': ['10.0.0.0/8', 'fd00::/8'], 'listen-port': ['3000-3999']}
+            'allow-net': ['10.0.0.0/8', 'fd00::/8'], 'host-port': ['3000-3999'], 'listen-port': ['3000-3999']}
   client = {'bind': {'path': f'{os.path.dirname(SBX)}/sbx-request', 'dst': '/tmp/sbx-request'}}
   os.makedirs(os.path.dirname(CONFIG), exist_ok = True)
   with open(CONFIG, 'w') as f: # YAML
     json.dump({'imports': ['global'], 'use': ['common', '_request'], 'command': ['bash', '-c', script],
-               'rules': {'_request': [client] + ([{'request': limits}] if request else [])}}, f)
+               'rules': {'_request': [client] + ([{'request': limits}] if request else []) +
+                         ([{'net': net}] if net else [])}}, f)
 
 def grants(name, *items):
   path = f'{GRANTS}/{name}.yml'
@@ -198,6 +199,67 @@ try:
   _, err = p.communicate(timeout = 30)
   log = open(LOG).read()
   check('nothing outside "request" applied', '192.168' not in log and 'Cannot' not in log, log + err)
+
+  # And ports, relayed by sbx-broker: host-port 3081 to a server on the host, listen-port 3082 to one in the sandbox
+  host = socket.create_server(('127.0.0.1', 3081))
+  def serve_host():
+    while True:
+      c, _ = host.accept()
+      with c: c.sendall(b'host\n')
+  threading.Thread(target = serve_host, daemon = True).start()
+
+  def get(port, sock = None):
+    '''The greeting of a server on the host's 127.0.0.1, "-" if none.'''
+    try:
+      with sock or socket.create_connection(('127.0.0.1', port), 1) as s:
+        s.settimeout(5)
+        return s.recv(10).decode().strip() or '-'
+    except TimeoutError: return 'timeout'
+    except OSError: return '-'
+
+  def wait(port, expect, timeout = 8):
+    end = time.monotonic() + timeout
+    while (got := get(port)) != expect and time.monotonic() < end: time.sleep(0.25)
+    return got
+
+  code = '''import socket, threading, time
+srv, held = socket.create_server(("127.0.0.1", 3082)), []
+def serve():
+  while True:
+    c, _ = srv.accept()
+    c.sendall(b"sandbox\\n")
+    held.append(c)
+threading.Thread(target = serve, daemon = True).start()
+for i in range(160):
+  try:
+    with socket.create_connection(("localhost", 3081), 1) as s: r = s.recv(10).decode().strip()
+  except OSError: r = ""
+  print(r or "-", flush = True)
+  time.sleep(0.25)
+'''
+  grants(NAME, {'host-port': 3081})
+  config(f'python3 -c {shlex.quote(code)}')
+  p = subprocess.Popen([SBX, 'run', NAME], stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
+  line = p.stdout.readline()
+  check('host-port at start, before the command', line == 'host\n', line)
+  check('no listen-port without a grant', get(3082) == '-')
+  grants(NAME, {'host-port': 3081}, {'listen-port': '3082'})
+  check('listen-port added to the file', wait(3082, 'sandbox') == 'sandbox')
+  held = socket.create_connection(('127.0.0.1', 3082), 1)
+  r = sbx('grant', 'revoke', NAME, '1')
+  check('sbx grant revoke stops host-port', until('-').strip() == '-', r.stderr)
+  check('a held connection is relayed', held.recv(10) == b'sandbox\n')
+  r = sbx('grant', 'revoke', NAME, '1')
+  check('sbx grant revoke stops listen-port', wait(3082, '-') == '-', r.stderr)
+  check('and closes its connections', get(3082, held) == '-')
+  p.terminate()
+  _, err = p.communicate(timeout = 30)
+  log = open(LOG).read()
+  check('no ports failed', 'Cannot' not in log, log + err)
+
+  config(f'{REQ} listen-port 3083; echo "asks $?"', net = 'none')
+  r = sbx('run', NAME)
+  check('network grants need "net: isolated"', 'asks 1' in r.stdout and '"listen-port" needs "net: isolated"' in r.stderr, r)
 
 finally:
   for p in procs: p.terminate()

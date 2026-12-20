@@ -22,10 +22,12 @@ request.  A grant is added to the sandbox's grants file.  Granted again, it
 is not asked for.
 
 The grants file is the truth: binds, of paths and devices, are mounted and
-unmounted in the running sandbox to match it, and with --net=isolated
-allow-net's ip rules added and deleted, when a request is granted and when
-the file changes or a grant expires, checked every TICK.  E.g. sbx grant
-revoke unmounts.  Other grants apply at the sandbox's next start.
+unmounted in the running sandbox to match it, when a request is granted and
+when the file changes or a grant expires, checked every TICK.  E.g. sbx grant
+revoke unmounts.  With --net-pid, the sandbox's own network, allow-net's ip
+rules are added and deleted there, and ports relayed, see Ports, from the
+start: they are applied before the broker is ready, so before bwrap starts.
+Without it, they are refused.
 
 One dialog is shown at a time, other requests wait for its answer.  A plain
 deny also refuses those waiting.  The dialog's buttons work only after
@@ -41,6 +43,7 @@ import time
 import base64
 import socket
 import struct
+import selectors
 import subprocess
 import argparse
 import datetime
@@ -74,6 +77,7 @@ MAX_MSG      = 256 * 1024 # As OpenSSH's agent
 MAX_REQUEST  = 4096 # Bytes, a JSON line
 MAX_REASON   = 500  # Characters shown
 TICK         = 2    # Seconds between checks of the grants file
+NET_GRANTS   = ('allow-net', 'host-port', 'listen-port') # In its network
 
 # Dialog answers
 DENY_FOR, DENY, ALLOW, ALLOW_FOR = 1, 2, 3, 4
@@ -334,22 +338,123 @@ class Agent:
     return answer in (ALLOW, ALLOW_FOR)
 
 
+class Ports:
+  '''host-port and listen-port grants, relayed between the host's localhost
+  and the sandbox's network, pid's, in which sbx's socket_maker() makes the
+  sockets.  Revoked, their connections are closed.'''
+  def __init__(self, pid):
+    self.pid    = pid
+    self.maker  = None # Started on first use
+    self.lock   = threading.Lock()
+    self.sel    = selectors.DefaultSelector()
+    self.grants = {} # Key -> (listeners, relayed connections)
+    threading.Thread(target = self.serve, daemon = True).start()
+
+
+  def socket(self, family):
+    '''A TCP socket in the sandbox's network.'''
+    with self.lock:
+      if self.maker is None: self.maker = sbx.socket_maker(self.pid)
+      self.maker.send(bytes([family]))
+      _, fds, *_ = socket.recv_fds(self.maker, 1, 1)
+    if not fds: raise OSError('No socket in the sandbox network')
+    return socket.socket(fileno = fds[0])
+
+
+  def add(self, key, name, ports):
+    '''Listen on ports, a range, as pasta does: host-port's on the sandbox's
+    localhost, listen-port's on the host's 127.0.0.1.'''
+    listeners = []
+    try:
+      for port in ports:
+        for family, addr in sbx.LOCALHOST[:2 if name == 'host-port' else 1]:
+          listeners.append((self.socket(family) if name == 'host-port' else
+                            socket.socket(family), port))
+          if not sbx.listen_tcp(listeners[-1][0], addr, port):
+            listeners.pop()[0].close()
+    except OSError:
+      for sock, _ in listeners: sock.close()
+      raise
+
+    with self.lock: self.grants[key] = [s for s, _ in listeners], set()
+    for sock, port in listeners:
+      self.sel.register(sock, selectors.EVENT_READ, (key, name, port))
+
+
+  def remove(self, key):
+    with self.lock: listeners, conns = self.grants.pop(key)
+    for sock in listeners:
+      self.sel.unregister(sock)
+      sock.close()
+    for sock in [s for conn in list(conns) for s in conn]:
+      try: sock.shutdown(socket.SHUT_RDWR)
+      except OSError: pass
+
+
+  def serve(self):
+    while True:
+      for k, _ in self.sel.select():
+        try: conn, _ = k.fileobj.accept()
+        except OSError: continue # Revoked
+        threading.Thread(target = self.relay, args = (conn, *k.data),
+                         daemon = True).start()
+
+
+  def relay(self, conn, key, name, port):
+    '''conn, to port on the host's localhost for host-port, else on the
+    sandbox's.'''
+    with conn:
+      try: peer = socket.create_connection(('localhost', port)) \
+          if name == 'host-port' else self.connect(port)
+      except OSError: return
+
+      with peer:
+        with self.lock:
+          if key not in self.grants: return # Revoked meanwhile
+          conns = self.grants[key][1]
+          conns.add((conn, peer))
+        try:
+          thread = threading.Thread(target = sbx.pump, args = (peer, conn))
+          thread.start()
+          sbx.pump(conn, peer)
+          thread.join()
+        finally:
+          with self.lock: conns.discard((conn, peer))
+
+
+  def connect(self, port):
+    '''A connection to port on the sandbox's localhost.'''
+    for family, addr in sbx.LOCALHOST:
+      sock = self.socket(family)
+      try:
+        sock.connect((addr, port))
+        return sock
+      except OSError as e:
+        sock.close()
+        error = e
+    raise error
+
+
 class Requests:
   '''Requests for grants, see the module.'''
   def __init__(self, broker, limits, net):
+    '''net, the sandbox's network's holder, if it is its own.'''
     self.broker = broker
     self.sbx    = sbx.SBX(argparse.Namespace(name = broker.name,
                                              verbose = broker.verbose))
     self.sbx.requests = {name: set(l) for name, l in limits.items()}
     self.path   = self.sbx.grants_file(broker.name)
     # Grants applied live, the network's only in its own namespace
-    self.kinds  = ('bind', 'allow-net') if net == 'isolated' else ('bind',)
+    self.kinds  = ('bind',) + (NET_GRANTS if net else ())
+    self.net    = net
+    self.ports  = net and Ports(net)
     self.bwrap  = None # PID, see sandbox()
     self.lock   = threading.Lock()
     self.failed = set() # Not applied, until the file changes
     self.stat   = None # The file's, when last reconciled
-    # Applied by sbx at start, as (name, params, created)
-    self.live   = {key: (*g, False) for key, g in self.in_force().items()}
+    # Bound by bwrap at start, as (name, params, created), see main()
+    self.live   = {key: (*g, False) for key, g in self.in_force().items()
+                   if g[0] == 'bind'}
 
 
   def serve(self, client):
@@ -379,6 +484,7 @@ class Requests:
     (name, params), = req.items()
     try: params = self.sbx.check_grant(name, params)
     except sbx.SBError as e: return refused(str(e))
+    if name not in self.kinds: return refused(f'"{name}" needs "net: isolated"')
     if name == 'bind': del params['dst'] # Bound at the resolved path
 
     now = datetime.datetime.now().replace(microsecond = 0)
@@ -413,6 +519,8 @@ class Requests:
   def key(self, name, params):
     '''The same for grants which apply the same.'''
     if name == 'allow-net': return sbx.parse_allow_net(self.sbx.expand(params))
+    if name in ('host-port', 'listen-port'):
+      return name, sbx.port_range(sbx.parse_ports(self.sbx.expand(params)))
     return json.dumps(params, sort_keys = True)
 
 
@@ -447,31 +555,33 @@ class Requests:
       if st != self.stat: self.failed.clear()
       self.stat = st
 
-      pid = self.sandbox()
-      if pid is None: return
       try: grants = self.in_force()
       except sbx.SBError as e:
         print(e, flush = True)
         return
 
+      sandbox = self.sandbox()
+      def pid(name): return sandbox if name == 'bind' else self.net
+
       def depth(grant): # Of a bind, mounted outer first, unmounted inner first
         name, params, *_ = grant
         return len(params['path']) if name == 'bind' else 0
 
-      for key in sorted(self.live.keys() - grants.keys(),
+      for key in sorted((k for k in self.live.keys() - grants.keys()
+                         if pid(self.live[k][0])),
                         key = lambda k: -depth(self.live[k])):
         name, params, created = self.live.pop(key)
-        try:
-          if name == 'bind': sbx.unmount_from(pid, params['path'], created)
-          else: self.rule(pid, key, 'del')
+        try: self.revoke(pid(name), key, name, params, created)
         except (OSError, subprocess.CalledProcessError, sbx.SBError) as e:
           print(f'Cannot revoke {name} {params}: {e}', flush = True)
         else: self.broker.log(f'Revoked {name} {params}')
 
-      for key in sorted(grants.keys() - self.live.keys() - self.failed,
+      for key in sorted((k for k in grants.keys() - self.live.keys() -
+                         self.failed if pid(grants[k][0])),
                         key = lambda k: depth(grants[k])):
         name, params = grants[key]
-        try: self.live[key] = name, params, self.apply(pid, key, name, params)
+        try: self.live[key] = (name, params,
+                               self.apply(pid(name), key, name, params))
         except (OSError, subprocess.CalledProcessError, sbx.SBError) as e:
           print(f'Cannot apply {name} {params}: {e}', flush = True)
           self.failed.add(key)
@@ -480,13 +590,20 @@ class Requests:
 
   def apply(self, pid, key, name, params):
     '''A grant, to the sandbox, pid.  Whether a mount point was created.'''
-    if name == 'allow-net':
-      self.rule(pid, key, 'add')
-      return False
-    path, dev = params['path'], params.get('dev', False)
-    st = os.stat(path)
-    return sbx.mount_into(pid, path, (st.st_dev, st.st_ino),
-                          not (params.get('read-write') or dev), dev)
+    if name == 'bind':
+      path, dev = params['path'], params.get('dev', False)
+      st = os.stat(path)
+      return sbx.mount_into(pid, path, (st.st_dev, st.st_ino),
+                            not (params.get('read-write') or dev), dev)
+    if name == 'allow-net': self.rule(pid, key, 'add')
+    else: self.ports.add(key, *key)
+    return False
+
+
+  def revoke(self, pid, key, name, params, created):
+    if name == 'bind': sbx.unmount_from(pid, params['path'], created)
+    elif name == 'allow-net': self.rule(pid, key, 'del')
+    else: self.ports.remove(key)
 
 
   def rule(self, pid, key, op):
@@ -511,8 +628,7 @@ class Requests:
       what = f"its port {params} on the host's 127.0.0.1"
     else: what = f"the host's port {params} on its localhost"
 
-    when = 'now' if name in self.kinds else 'from its next start'
-    text = f'Sandbox "{self.broker.name}" asks for {what}, {when}.'
+    text = f'Sandbox "{self.broker.name}" asks for {what}.'
     return text + (f'\n\nIt says: {reason}' if reason else '')
 
 
@@ -539,7 +655,8 @@ def main():
   parser.add_argument('--sbx-request', help = 'request socket path to listen on')
   parser.add_argument('--requests', type = json.loads, default = {},
                       help = '"request" limits, as JSON')
-  parser.add_argument('--net', help = "the sandbox's network mode")
+  parser.add_argument('--net-pid', type = int,
+                      help = "the sandbox's network's holder, if its own")
   parser.add_argument('--pid-fd', type = int, required = True,
                       help = "fd to read bwrap's PID from")
   parser.add_argument('--ready-fd', type = int, required = True,
@@ -557,7 +674,8 @@ def main():
   if args.ssh_agent:
     listen(args.ssh_agent, Agent(broker, args.agent, set(args.key)).serve)
   if args.sbx_request:
-    requests = Requests(broker, args.requests, args.net)
+    requests = Requests(broker, args.requests, args.net_pid)
+    requests.reconcile() # The network's grants, before bwrap starts
     listen(args.sbx_request, requests.serve)
   os.write(args.ready_fd, b'x')
   os.close(args.ready_fd)

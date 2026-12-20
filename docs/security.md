@@ -237,13 +237,15 @@ read-write, and last, as the sandbox's, its reason:
 - *Deny for N* - Every request, without asking, until the time is up.
 - *Allow for N* - This request, the grant expiring then.
 
-A grant is added to the sandbox's grants file.  A bind or ``allow-net``
-applies at once, others from the sandbox's next start, see
+A grant is added to the sandbox's grants file and applies at once, see
 [Grants](configuration.md#grants).  A request granted before is granted
 without asking.  ``allow-net`` adds an ``ip rule`` in the sandbox's, or
 container's, own network, after those blocking the host's addresses, run in
 the user namespace owning it, which sbx created and the sandbox has no
-privileges in.  To bind live,
+privileges in.  ``sbx-broker`` relays granted ports itself, as pasta does
+those configured: ``host-port`` listens on the sandbox's ``localhost``, with
+sockets made there by a process joined to that user namespace, not dumpable,
+and ``listen-port`` on the host's ``127.0.0.1``.  To bind live,
 ``sbx-broker`` forks a process which joins the user namespace owning the
 sandbox's mounts, as its owner, so without privileges.  It is not dumpable,
 so the sandbox cannot ptrace it, never joins its PID namespace and mounts only
