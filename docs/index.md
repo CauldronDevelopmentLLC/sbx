@@ -79,6 +79,7 @@ guides/limits
 concepts/how-it-works
 concepts/configuration
 concepts/security
+concepts/comparison
 ```
 
 ```{toctree}
