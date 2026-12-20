@@ -17,7 +17,7 @@ needs no root privileges, daemons or OCI container images.
 package or an AI agent, can reach on your system today: keys, browser logins,
 credentials, startup files to persist in, your screen, keyboard and
 clipboard, other processes and your network.  It is read-only, shows no
-secrets and needs only Python, not sbx:
+secrets and needs only Python and curl, not sbx:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/CauldronDevelopmentLLC/sbx/refs/heads/main/sbx-probe | python3 -

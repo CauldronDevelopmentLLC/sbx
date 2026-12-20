@@ -4,7 +4,7 @@
 the probe runs, as your user.  Run it on the host, then in a sandbox, to
 compare.
 
-It is installed with sbx.  To try it first, it needs only Python:
+It is installed with sbx.  To try it first, it needs only Python and curl:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/CauldronDevelopmentLLC/sbx/refs/heads/main/sbx-probe | python3 -

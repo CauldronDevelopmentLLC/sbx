@@ -40,7 +40,7 @@ limitations.
 
 Run [`sbx-probe`](guides/probe.md) on your system to see what any program you
 run can reach today, e.g. your keys, browser logins, screen and keyboard.  It
-needs only Python:
+needs only Python and curl:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/CauldronDevelopmentLLC/sbx/refs/heads/main/sbx-probe | python3 -
