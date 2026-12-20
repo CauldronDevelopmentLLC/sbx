@@ -22,8 +22,9 @@ request.  A grant is added to the sandbox's grants file.  Granted again, it
 is not asked for.
 
 The grants file is the truth: binds, of paths and devices, are mounted and
-unmounted in the running sandbox to match it, when a request is granted and
-when the file changes or a grant expires, checked every TICK.  E.g. sbx grant
+unmounted in the running sandbox to match it, and with --net=isolated
+allow-net's ip rules added and deleted, when a request is granted and when
+the file changes or a grant expires, checked every TICK.  E.g. sbx grant
 revoke unmounts.  Other grants apply at the sandbox's next start.
 
 One dialog is shown at a time, other requests wait for its answer.  A plain
@@ -40,6 +41,7 @@ import time
 import base64
 import socket
 import struct
+import subprocess
 import argparse
 import datetime
 import threading
@@ -334,18 +336,20 @@ class Agent:
 
 class Requests:
   '''Requests for grants, see the module.'''
-  def __init__(self, broker, limits):
+  def __init__(self, broker, limits, net):
     self.broker = broker
     self.sbx    = sbx.SBX(argparse.Namespace(name = broker.name,
                                              verbose = broker.verbose))
     self.sbx.requests = {name: set(l) for name, l in limits.items()}
     self.path   = self.sbx.grants_file(broker.name)
+    # Grants applied live, the network's only in its own namespace
+    self.kinds  = ('bind', 'allow-net') if net == 'isolated' else ('bind',)
     self.bwrap  = None # PID, see sandbox()
-    self.mounts = threading.Lock()
-    self.failed = set() # Binds not mounted, until the file changes
+    self.lock   = threading.Lock()
+    self.failed = set() # Not applied, until the file changes
     self.stat   = None # The file's, when last reconciled
-    # Bound by bwrap at start, as (path, created)
-    self.live   = {key: (p['path'], False) for key, p in self.binds().items()}
+    # Applied by sbx at start, as (name, params, created)
+    self.live   = {key: (*g, False) for key, g in self.in_force().items()}
 
 
   def serve(self, client):
@@ -381,7 +385,7 @@ class Requests:
     for grant in self.grants(now):
       if sbx.grant_action(grant) == (name, params):
         return {'granted': True, 'expires': sbx.grant_expires(grant),
-                'live': self.key(params) in self.live}
+                'live': self.key(name, params) in self.live}
 
     if self.broker.refuse: return refused(self.broker.refuse)
     answer, seconds = self.broker.decide(
@@ -397,7 +401,7 @@ class Requests:
       sbx.write_grants(self.path, self.grants(now) + [grant])
     self.reconcile()
     return {'granted': True, 'expires': grant.get('expires'),
-            'live': self.key(params) in self.live if name == 'bind' else False}
+            'live': self.key(name, params) in self.live}
 
 
   def grants(self, now):
@@ -406,20 +410,23 @@ class Requests:
             if now < (sbx.grant_expires(g) or datetime.datetime.max)]
 
 
-  def key(self, params): return json.dumps(params, sort_keys = True)
+  def key(self, name, params):
+    '''The same for grants which apply the same.'''
+    if name == 'allow-net': return sbx.parse_allow_net(self.sbx.expand(params))
+    return json.dumps(params, sort_keys = True)
 
 
-  def binds(self):
-    '''The file's binds in force, by key.'''
-    binds = {}
+  def in_force(self):
+    '''The file's grants applied live, by key.'''
+    grants = {}
     for grant in self.grants(datetime.datetime.now()):
       name, params = sbx.grant_action(grant)
-      if name != 'bind': continue
+      if name not in self.kinds: continue
       try: params = self.sbx.check_grant(name, params)
       except sbx.SBError: continue
-      del params['dst']
-      binds[self.key(params)] = params
-    return binds
+      if name == 'bind': del params['dst']
+      grants[self.key(name, params)] = name, params
+    return grants
 
 
   def sandbox(self):
@@ -433,8 +440,8 @@ class Requests:
 
 
   def reconcile(self):
-    '''Mount and unmount binds to match the grants file.'''
-    with self.mounts:
+    '''Apply and revoke grants to match the grants file.'''
+    with self.lock:
       try: st = os.stat(self.path)
       except FileNotFoundError: st = None
       if st != self.stat: self.failed.clear()
@@ -442,32 +449,50 @@ class Requests:
 
       pid = self.sandbox()
       if pid is None: return
-      try: binds = self.binds()
+      try: grants = self.in_force()
       except sbx.SBError as e:
         print(e, flush = True)
         return
 
-      for key in sorted(self.live.keys() - binds.keys(),
-                        key = lambda k: -len(self.live[k][0])): # Inner first
-        path, created = self.live.pop(key)
-        try: sbx.unmount_from(pid, path, created)
-        except (OSError, sbx.SBError) as e:
-          print(f'Cannot unmount "{path}": {e}', flush = True)
-        else: self.broker.log(f'Unmounted "{path}"')
+      def depth(grant): # Of a bind, mounted outer first, unmounted inner first
+        name, params, *_ = grant
+        return len(params['path']) if name == 'bind' else 0
 
-      for key in sorted(binds.keys() - self.live.keys() - self.failed,
-                        key = lambda k: len(binds[k]['path'])):
-        params = binds[key]
-        path, dev = params['path'], params.get('dev', False)
+      for key in sorted(self.live.keys() - grants.keys(),
+                        key = lambda k: -depth(self.live[k])):
+        name, params, created = self.live.pop(key)
         try:
-          st = os.stat(path)
-          self.live[key] = path, sbx.mount_into(
-            pid, path, (st.st_dev, st.st_ino),
-            not (params.get('read-write') or dev), dev)
-        except (OSError, sbx.SBError) as e:
-          print(f'Cannot bind "{path}": {e}', flush = True)
+          if name == 'bind': sbx.unmount_from(pid, params['path'], created)
+          else: self.rule(pid, key, 'del')
+        except (OSError, subprocess.CalledProcessError, sbx.SBError) as e:
+          print(f'Cannot revoke {name} {params}: {e}', flush = True)
+        else: self.broker.log(f'Revoked {name} {params}')
+
+      for key in sorted(grants.keys() - self.live.keys() - self.failed,
+                        key = lambda k: depth(grants[k])):
+        name, params = grants[key]
+        try: self.live[key] = name, params, self.apply(pid, key, name, params)
+        except (OSError, subprocess.CalledProcessError, sbx.SBError) as e:
+          print(f'Cannot apply {name} {params}: {e}', flush = True)
           self.failed.add(key)
-        else: self.broker.log(f'Mounted "{path}"')
+        else: self.broker.log(f'Applied {name} {params}')
+
+
+  def apply(self, pid, key, name, params):
+    '''A grant, to the sandbox, pid.  Whether a mount point was created.'''
+    if name == 'allow-net':
+      self.rule(pid, key, 'add')
+      return False
+    path, dev = params['path'], params.get('dev', False)
+    st = os.stat(path)
+    return sbx.mount_into(pid, path, (st.st_dev, st.st_ino),
+                          not (params.get('read-write') or dev), dev)
+
+
+  def rule(self, pid, key, op):
+    net, port = key
+    sbx.run_ip(pid, [f'-{net.version}', 'rule', op] +
+               sbx.net_rule(net, port, sbx.GRANTED_PREF, 'lookup main').split())
 
 
   def tick(self):
@@ -486,7 +511,7 @@ class Requests:
       what = f"its port {params} on the host's 127.0.0.1"
     else: what = f"the host's port {params} on its localhost"
 
-    when = 'now' if name == 'bind' else 'from its next start'
+    when = 'now' if name in self.kinds else 'from its next start'
     text = f'Sandbox "{self.broker.name}" asks for {what}, {when}.'
     return text + (f'\n\nIt says: {reason}' if reason else '')
 
@@ -514,6 +539,7 @@ def main():
   parser.add_argument('--sbx-request', help = 'request socket path to listen on')
   parser.add_argument('--requests', type = json.loads, default = {},
                       help = '"request" limits, as JSON')
+  parser.add_argument('--net', help = "the sandbox's network mode")
   parser.add_argument('--pid-fd', type = int, required = True,
                       help = "fd to read bwrap's PID from")
   parser.add_argument('--ready-fd', type = int, required = True,
@@ -531,7 +557,7 @@ def main():
   if args.ssh_agent:
     listen(args.ssh_agent, Agent(broker, args.agent, set(args.key)).serve)
   if args.sbx_request:
-    requests = Requests(broker, args.requests)
+    requests = Requests(broker, args.requests, args.net)
     listen(args.sbx_request, requests.serve)
   os.write(args.ready_fd, b'x')
   os.close(args.ready_fd)

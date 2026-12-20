@@ -60,6 +60,7 @@ BLOCKED_NETS   = ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16',
                   '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/3', 'fc00::/7',
                   'fe80::/10', 'ff00::/8')
 DNS_FORWARD    = '192.0.2.53' # TEST-NET-1, pasta maps it to the host's resolver
+GRANTED_PREF   = 150          # ip rule priority of allow-net grants
 NS_GET_USERNS  = 0xb701       # From linux/nsfs.h
 PR_SET_PDEATHSIG, PR_SET_DUMPABLE, PR_SET_SECCOMP, PR_CAPBSET_DROP, \
   PR_SET_NO_NEW_PRIVS = 1, 4, 22, 24, 38
@@ -156,6 +157,21 @@ def in_mounts(pid, func):
   os.waitpid(child, 0)
   if isinstance(result, SBError): raise result
   return result
+
+
+def run_ip(pid, args, rules = None):
+  '''ip in pid's network namespace, joined to the user namespace owning it,
+  as its owner.  Opened here, so they are pid's even if it exits.'''
+  net = os.open(f'/proc/{pid}/ns/net', os.O_RDONLY)
+  try:
+    user = fcntl.ioctl(net, NS_GET_USERNS)
+    try:
+      subprocess.run(['nsenter', f'--user=/proc/self/fd/{user}',
+                      f'--net=/proc/self/fd/{net}', '--preserve-credentials',
+                      '--keep-caps', 'ip'] + args, input = rules, text = True,
+                     check = True, pass_fds = (user, net))
+    finally: os.close(user)
+  finally: os.close(net)
 
 
 def mount_into(pid, path, ino, read_only, dev):
@@ -337,6 +353,12 @@ def parse_allow_net(s):
   return ipaddress.ip_network(addr), int(port) if port else None
 
 
+def net_rule(net, port, pref, action):
+  '''An ip rule for packets to net, to its TCP port if given.'''
+  match = f' ipproto tcp dport {port}' if port else ''
+  return f'to {net}{match} pref {pref} {action}'
+
+
 def parse_ports(s):
   '''Parse "<port>" or "<first>-<last>" into a pasta port spec.'''
   first, _, last = s.partition('-')
@@ -438,6 +460,7 @@ class SBX:
     self.net              = None
     self.holder           = None # pidfd, see start_holder()
     self.allow_net        = set()
+    self.granted_net      = set() # allow-net grants, see apply_grants()
     self.host_ports       = set()
     self.listen_ports     = set()
     self.proxies          = set()
@@ -1059,7 +1082,10 @@ class SBX:
               file = sys.stderr)
         continue
       self.log(f'Granted {name}: {params}')
-      self.apply_action({name: params})
+      # Their own rules, which sbx-broker deletes when revoked
+      if name == 'allow-net':
+        self.granted_net.add(parse_allow_net(self.expand(params)))
+      else: self.apply_action({name: params})
 
 
   def action_limits(self, params):
@@ -1288,8 +1314,9 @@ class SBX:
 
     if 'ssh-agent' in socks:
       args += [f'--agent={agent}'] + [f'--key={k}' for k in sorted(self.ssh_keys)]
-    if self.requests: args.append('--requests=' + json.dumps(
-      {name: sorted(limits) for name, limits in self.requests.items()}))
+    if self.requests: args += ['--requests=' + json.dumps(
+      {name: sorted(limits) for name, limits in self.requests.items()}),
+      f'--net={self.net}']
 
     pid_r, self.broker_pid = os.pipe() # bwrap's, see run_sandbox()
     self.start_helper('sbx-broker', [self.args.name, f'--exit-fd={self.sync_r}',
@@ -1474,8 +1501,6 @@ class SBX:
 
 
   def setup_net(self):
-    self.net = self.net or 'isolated'
-
     # Ports of other containers' localhost reachable on this one's
     links = self.config.get('link', {})
     if not isinstance(links, dict):
@@ -1540,12 +1565,10 @@ class SBX:
   def start_net(self, pid):
     '''Configure the holder's network.'''
     ns = f'/proc/{pid}/ns'
-    ip = ['nsenter', f'--user={ns}/user', f'--net={ns}/net',
-          '--preserve-credentials', '--keep-caps', 'ip']
 
     try:
       if self.net == 'none':
-        subprocess.run(ip + ['link', 'set', 'lo', 'up'], check = True)
+        run_ip(pid, ['link', 'set', 'lo', 'up'])
         return
 
       self.allow_proxies()
@@ -1561,8 +1584,7 @@ class SBX:
          '-U', 'none', str(pid)], check = True)
 
       for version, rules in self.net_rules().items():
-        subprocess.run(ip + [f'-{version}', '-batch', '-'], input = rules,
-                       text = True, check = True)
+        run_ip(pid, [f'-{version}', '-batch', '-'], rules)
 
     except (OSError, subprocess.CalledProcessError) as e:
       raise SBError(f'Failed to set up network: {e}')
@@ -1597,13 +1619,14 @@ class SBX:
 
     rules = {4: '', 6: ''}
     def add(pref, action, net, port = None):
-      net   = ipaddress.ip_network(net)
-      match = f' ipproto tcp dport {port}' if port else ''
-      rules[net.version] += f'rule add to {net}{match} pref {pref} {action}\n'
+      net = ipaddress.ip_network(net)
+      rules[net.version] += f'rule add {net_rule(net, port, pref, action)}\n'
 
     # The host first, allow-net cannot unblock it
     for net in host: add(50, 'prohibit', net)
     for net, port in self.allow_net: add(100, 'lookup main', net, port)
+    for net, port in self.granted_net:
+      add(GRANTED_PREF, 'lookup main', net, port)
     for net in BLOCKED_NETS: add(200, 'prohibit', net)
 
     return rules
@@ -2035,6 +2058,7 @@ class SBX:
     for origin, rules in self.uses + self.local_uses:
       self.apply_rule(rules, origin)
     self.apply_grants()
+    self.net = self.net or 'isolated'
     self.cmd_args += self.late_args
     self.setup_seccomp()
     self.sync_r, self.sync_w = os.pipe() # See watch_sandbox()
@@ -2354,8 +2378,8 @@ class SBX:
 
 
   def grant_revoke(self):
-    '''A running sandbox's sbx-broker unmounts binds, others go at its next
-    start.'''
+    '''A running sandbox's sbx-broker unmounts binds and deletes allow-net's
+    rules, others go at its next start.'''
     path, numbers = self.grants_file(self.args.target), set(self.args.numbers)
     with self.grants_lock():
       grants = read_grants(path)

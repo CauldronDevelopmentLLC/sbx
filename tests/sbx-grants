@@ -30,7 +30,7 @@ def sbx(*args, env = {}):
 
 def config(script, request = True):
   limits = {'bind': ['~/allowed'], 'bind-rw': ['~/allowed/rw'], 'dev': ['/dev/net/*'],
-            'allow-net': ['10.0.0.0/8'], 'listen-port': ['3000-3999']}
+            'allow-net': ['10.0.0.0/8', 'fd00::/8'], 'listen-port': ['3000-3999']}
   client = {'bind': {'path': f'{os.path.dirname(SBX)}/sbx-request', 'dst': '/tmp/sbx-request'}}
   os.makedirs(os.path.dirname(CONFIG), exist_ok = True)
   with open(CONFIG, 'w') as f: # YAML
@@ -176,8 +176,28 @@ try:
   check('read-only stays read-only, read-write needs bind-rw', until('- - - - - -').split() == '- - - - - -'.split())
   p.terminate()
   p.communicate(timeout = 30)
-  log = open(f'{os.environ.get("XDG_RUNTIME_DIR", f"/run/sbx/{os.getuid()}")}/sbx/{NAME}/broker.log').read()
+  LOG = f'{os.environ.get("XDG_RUNTIME_DIR", f"/run/sbx/{os.getuid()}")}/sbx/{NAME}/broker.log'
+  log = open(LOG).read()
   check('nothing outside "request" bound', f'{tmp}/other' not in log and 'Cannot' not in log, log)
+
+  # So do allow-net's rules, in the sandbox's network
+  grants(NAME, {'allow-net': '10.1.2.3'})
+  config(f'{REQ} allow-net 10.1.2.3; for i in $(seq 120); do n=$({{ ip rule show pref 150; ip -6 rule show pref 150; }} | '
+         'grep -o "all to [^ ]*" | cut -c8- | sort | paste -sd, -); echo "${n:--}"; sleep 0.25; done')
+  p = subprocess.Popen([SBX, 'run', NAME], stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
+  check('a request granted before is granted, applied at start', p.stdout.readline() == 'Granted, now\n')
+  check('allow-net at start', until('10.1.2.3').strip() == '10.1.2.3')
+  grants(NAME, {'allow-net': '10.1.2.3'}, {'allow-net': '10.4.0.0/16:443'}, {'allow-net': 'fd00::/16'},
+         {'allow-net': '192.168.1.1'})
+  line = until('10.1.2.3,10.4.0.0/16,fd00::/16')
+  check('allow-net added to the file', line.strip() == '10.1.2.3,10.4.0.0/16,fd00::/16', line)
+  r = sbx('grant', 'revoke', NAME, '1')
+  line = until('10.4.0.0/16,fd00::/16')
+  check('sbx grant revoke deletes the rule', line.strip() == '10.4.0.0/16,fd00::/16', line + r.stderr)
+  p.terminate()
+  _, err = p.communicate(timeout = 30)
+  log = open(LOG).read()
+  check('nothing outside "request" applied', '192.168' not in log and 'Cannot' not in log, log + err)
 
 finally:
   for p in procs: p.terminate()

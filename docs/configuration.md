@@ -259,10 +259,12 @@ Requires Linux 5.14+, for ``cgroup.kill``.
 ## Grants
 
 A grant adds access to a sandbox, or a container, from its next start, and a
-bind, of a path or device, at once if it runs with ``request``: its
-``sbx-broker`` mounts and unmounts binds to match the grants file, within 2
-seconds of a change or an expiry, e.g. ``sbx grant revoke``.  Unmounting
-leaves files the sandbox opened, or copied, with it.  Grants are in ``~/.local/share/sbx/grants/<sandbox>.yml``, or
+bind, of a path or device, or an ``allow-net``, with ``net: isolated``, at once
+if it runs with ``request``: its ``sbx-broker`` applies and revokes them to
+match the grants file, within 2 seconds of a change or an expiry, e.g. ``sbx
+grant revoke``.  Unmounting leaves files the sandbox opened, or copied, with
+it.  A revoked ``allow-net`` stops open connections too, which time out.
+Grants are in ``~/.local/share/sbx/grants/<sandbox>.yml``, or
 ``<sandbox>/<container>.yml``, where no sandbox can reach them.  Each is one
 action with when it was granted, when it expires, if ever, and why:
 
