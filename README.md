@@ -42,7 +42,7 @@ Each sandbox has its own home in ``~/.local/share/sbx/containers/<name>`` and
 config in ``~/.config/sbx/containers/<name>/config.yml``.  Sandboxes made from
 the same template share one read-only install of the program, an image in
 ``~/.local/share/sbx/images``.  ``sbx list-rules`` shows the rules available,
-see [Configuration](docs/configuration.md) to write your own.
+see [Configuration](https://cauldrondevelopmentllc.github.io/sbx/concepts/configuration.html) to write your own.
 
 ## Threats
 
@@ -65,7 +65,7 @@ What sbx does not stop:
 - Files a sandbox writes are untrusted wherever else they are used.
 - Kernel, driver, X server or ``sbx`` bugs.
 
-See [Security](docs/security.md) for details and limitations.
+See [Security](https://cauldrondevelopmentllc.github.io/sbx/concepts/security.html) for details and limitations.
 
 ## Install
 
@@ -85,7 +85,7 @@ and a ``tmpfiles.d`` entry for ``/run/sbx``, where users without
 copying, never by linking to a checkout which a sandbox can write.  ``make
 check`` runs the tests.
 
-On X11, see also [X11](docs/security.md#x11) on removing the X server's
+On X11, see also [X11](https://cauldrondevelopmentllc.github.io/sbx/concepts/security.html#x11) on removing the X server's
 access grant by user.
 
 ## Usage
@@ -118,11 +118,11 @@ template installed, and ``sbx image update <image>...`` the images given.
 ``sbx image list`` lists images and ``sbx image delete <image>...`` deletes
 installed ones.
 Their update-hooks run in a sandbox, see
-[Images](docs/configuration.md#images).
+[Images](https://cauldrondevelopmentllc.github.io/sbx/guides/images.html).
 
 ``sbx grant list``, ``sbx grant revoke <name> <n>...`` and ``sbx grant edit
 <name>`` show and change the access granted to sandboxes beyond their config,
-see [Grants](docs/configuration.md#grants).
+see [Grants](https://cauldrondevelopmentllc.github.io/sbx/guides/grants.html).
 
 ``sbx rename <old> <new>`` renames a sandbox's config and home.  Files shared
 with it through the file dialog are not carried over.
@@ -133,12 +133,13 @@ with ``-r``, only the rules given.  Templates are looked up in
 ``~/.config/sbx/templates``, then in those installed with sbx, so yours can
 replace them.  ``sbx template <name> <template>`` saves a sandbox's config
 directory as a template there and its home as an image new sandboxes made
-from it start with, see [Templates](docs/configuration.md#templates).
+from it start with, see [Templates](https://cauldrondevelopmentllc.github.io/sbx/concepts/configuration.html#templates).
 
 ## Documentation
 
-- [Configuration](docs/configuration.md) - Config files, hooks and actions.
-- [Security](docs/security.md) - How each layer works, and its limitations.
+The full documentation is at <https://cauldrondevelopmentllc.github.io/sbx/>: getting started, guides, how sbx
+works and its security model, and a reference of every command, config key and
+action.  Its sources are in [docs](docs), built with ``make docs``.
 
 ## License
 

@@ -5,6 +5,7 @@ BASH     := $(DESTDIR)$(PREFIX)/share/bash-completion/completions
 FISH     := $(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d
 TMPFILES := $(DESTDIR)$(PREFIX)/lib/tmpfiles.d
 PROGRAMS := sbx sbx-portal sbx-x11 sbx-broker
+SPHINX   ?= sphinx-build # pip install -r docs/requirements.txt
 
 install: root
 	install -d $(BIN) $(LIB) $(BASH) $(FISH) $(TMPFILES)
@@ -35,4 +36,7 @@ check:
 	tests/sbx-paths
 	tests/sbx-grants
 
-.PHONY: install uninstall root check
+docs:
+	$(SPHINX) -W --keep-going -n -b html docs docs/_build/html
+
+.PHONY: install uninstall root check docs
