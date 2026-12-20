@@ -163,10 +163,12 @@ events are not checked.  Without a compositing manager, a client can read
 the screen's contents under its own windows where they are unpainted or
 overlapped.  Vendor extensions such as NVIDIA's ``NV-GLX`` are passed
 unfiltered.  Whether the user is active stays visible, e.g. through the
-pointer's position.  X11 shares one server between all clients, so filtering
-it can only approach the isolation of Wayland.  With ``-v``, denials and
-hidden properties are logged to ``$XDG_RUNTIME_DIR/sbx/<sandbox>/x11.log``,
-e.g. to find a property an application needs.
+pointer's position.  A client sees other windows appear and may draw its own
+over them, e.g. over sbx's dialogs to disguise what they ask.  X11 shares one
+server between all clients, so filtering it can only approach the isolation
+of Wayland.  With ``-v``, denials and hidden properties are logged to
+``$XDG_RUNTIME_DIR/sbx/<sandbox>/x11.log``, e.g. to find a property an
+application needs.
 
 The proxy adds latency to every round trip, about 20 µs when idle and more
 when the X server is busy between requests.  Applications which wait for the
@@ -224,7 +226,8 @@ One dialog is shown at a time and stays until answered, so ssh waits for it.
 Its buttons work only a second after it appears, so a click or key timed by
 the sandbox cannot answer it, and it is hidden from accessibility.  With
 ``x11: trusted`` the sandbox could answer it, so signing is refused, as it is
-without a display.
+without a display.  Any sandbox with X11 access can still draw over it, see
+*X11*, so on X11 its text is only as trustworthy as those sandboxes.
 The server is named only if the host's agent verified the session it is for
 and its key is in ``known_hosts``, not hashed.  An approved signature lets the
 sandbox log in and do anything the key allows on that server.  Each container
